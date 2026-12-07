@@ -1,0 +1,10 @@
+.venv/
+.uv/
+__pycache__/
+*.pyc
+*.log
+*.old
+launcher/installed.json
+launcher/pending*/
+launcher/backup/
+Claude outputs/

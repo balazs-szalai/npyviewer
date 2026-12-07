@@ -1,0 +1,10 @@
+Windows Registry Editor Version 5.00
+
+; Removes the "Open with" entry Windows keeps for programs named npyviewer.exe.
+; Both the uv launcher .venv\Scripts\npyviewer.exe and a launcher with the same
+; name share this one entry; after .venv was rebuilt it pointed to a file that
+; was gone, so Windows kept asking which program to use.
+; Only your own user account is affected. Afterwards choose
+; npyviewer-launcher.exe in "Open with" (see the README / F1 help).
+
+[-HKEY_CURRENT_USER\Software\Classes\Applications\npyviewer.exe]

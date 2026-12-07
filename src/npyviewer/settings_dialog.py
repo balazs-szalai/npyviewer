@@ -1,0 +1,98 @@
+"""Settings dialog."""
+
+import os
+from dataclasses import replace
+
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QSpinBox,
+)
+
+from .settings import Settings
+
+ENCODINGS = ["ASCII", "latin1", "bytes"]
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self._settings = settings
+
+        self.allow_pickle = QCheckBox("Allow loading pickled Python objects")
+        self.allow_pickle.setToolTip(
+            "Needed for files that contain dicts, lists or other Python objects.\n"
+            "Unpickling can run arbitrary code - only use it for files you trust."
+        )
+        self.allow_pickle.setChecked(settings.allow_pickle)
+
+        self.ask_on_pickle = QCheckBox("Ask me when a file needs pickle")
+        self.ask_on_pickle.setChecked(settings.ask_on_pickle)
+
+        self.mmap = QCheckBox("Memory-map plain arrays (faster for very large files)")
+        self.mmap.setChecked(settings.mmap)
+
+        self.encoding = QComboBox()
+        self.encoding.addItems(ENCODINGS)
+        self.encoding.setToolTip("Use 'latin1' for files pickled with Python 2.")
+        self.encoding.setCurrentText(settings.encoding)
+
+        self.max_children = QSpinBox()
+        self.max_children.setRange(10, 1_000_000)
+        self.max_children.setSingleStep(100)
+        self.max_children.setValue(settings.max_children)
+
+        self.precision = QSpinBox()
+        self.precision.setRange(1, 17)
+        self.precision.setValue(settings.float_precision)
+
+        self.load_threads = QSpinBox()
+        self.load_threads.setRange(1, 64)
+        self.load_threads.setValue(settings.load_threads)
+        self.load_threads.setSuffix(" files at a time")
+        self.load_threads.setToolTip(
+            "How many files are read at the same time. Much faster for many files on a\n"
+            "network or ssh-mounted folder (try 16-32 there); 1 = one after another.")
+
+        cores = os.cpu_count() or 1
+        self.compute_threads = QSpinBox()
+        self.compute_threads.setRange(0, 256)
+        self.compute_threads.setSpecialValueText(f"auto (all {cores} cores)")
+        self.compute_threads.setValue(settings.compute_threads)
+        self.compute_threads.setSuffix(" threads")
+        self.compute_threads.setToolTip(
+            "How many threads compute the plot variables (files and independent expressions\n"
+            "in parallel). 0 = one per CPU core.")
+
+        self.remember_plot = QCheckBox("Remember the plot setup between sessions")
+        self.remember_plot.setToolTip("Open another file with the same structure and get the same figure.")
+        self.remember_plot.setChecked(settings.remember_plot)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        form = QFormLayout(self)
+        form.addRow(self.allow_pickle)
+        form.addRow(self.ask_on_pickle)
+        form.addRow(self.mmap)
+        form.addRow("Pickle encoding:", self.encoding)
+        form.addRow("Max items per tree node:", self.max_children)
+        form.addRow("Float precision (digits):", self.precision)
+        form.addRow("Parallel file loading:", self.load_threads)
+        form.addRow("Parallel computing:", self.compute_threads)
+        form.addRow(self.remember_plot)
+        form.addRow(buttons)
+
+    def result_settings(self) -> Settings:
+        return replace(
+            self._settings,
+            allow_pickle=self.allow_pickle.isChecked(),
+            ask_on_pickle=self.ask_on_pickle.isChecked(),
+            mmap=self.mmap.isChecked(),
+            encoding=self.encoding.currentText(),
+            max_children=self.max_children.value(),
+            float_precision=self.precision.value(),
+            remember_plot=self.remember_plot.isChecked(),
+            load_threads=self.load_threads.value(),
+            compute_threads=self.compute_threads.value(),
+        )

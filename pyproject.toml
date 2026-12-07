@@ -1,0 +1,26 @@
+[project]
+name = "npyviewer"
+version = "0.1.0"
+description = "Double-click viewer for NumPy .npy / .npz files"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "PySide6",
+    "matplotlib",
+]
+
+# A GUI script gets a .exe in .venv\Scripts that runs without a console window.
+# For the .npy association use npyviewer-launcher.exe instead: uv may rebuild .venv.
+[project.gui-scripts]
+npyviewer = "npyviewer.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+# Only Pythons that uv installs itself - never one that happens to be on the
+# computer (e.g. a conda/miniforge Python, whose DLLs clash with the PySide6
+# wheels: "DLL load failed while importing QtCore").
+python-preference = "only-managed"
