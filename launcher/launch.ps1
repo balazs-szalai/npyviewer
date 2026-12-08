@@ -225,12 +225,31 @@ try {
     } catch { }
 
     # 1) environment: Python + packages (fast when nothing changed)
-    $r = Invoke-Step $uv ("sync --project " + (Quote $Project)) "Preparing Python and packages..."
+    # --inexact: keeps the extra packages you installed (Tools -> Install Python packages)
+    $r = Invoke-Step $uv ("sync --inexact --project " + (Quote $Project)) "Preparing Python and packages..."
     $pythonw = Join-Path $Project ".venv\Scripts\pythonw.exe"
     if ($r.Code -ne 0 -or -not (Test-Path -LiteralPath $pythonw)) {
         Show-Message ("Setting up the Python environment failed (uv sync, exit code $($r.Code)):`n`n" +
                       (Tail $r.Output) + "`n`nRun npyviewer-debug.bat for details.")
         exit 2
+    }
+    $env:NPYVIEWER_UV = $uv   # the viewer's package dialog uses the same uv
+
+    # your extra packages: installed again when .venv was rebuilt (or the list changed)
+    if ($env:APPDATA) {
+        $pkgFile = Join-Path $env:APPDATA "npyviewer\packages.txt"
+        $marker = Join-Path $Project ".venv\npyviewer-packages.txt"
+        if (Test-Path -LiteralPath $pkgFile) {
+            $want = (Get-Content -LiteralPath $pkgFile -Raw)
+            $have = if (Test-Path -LiteralPath $marker) { Get-Content -LiteralPath $marker -Raw } else { "" }
+            if ("$want".Trim() -and "$want" -ne "$have") {
+                $python = Join-Path $Project ".venv\Scripts\python.exe"
+                $r = Invoke-Step $uv ("pip install --python " + (Quote $python) + " -r " + (Quote $pkgFile)) `
+                    "Installing your extra Python packages..."
+                if ($r.Code -eq 0) { Copy-Item -LiteralPath $pkgFile -Destination $marker -Force }
+                else { $env:NPYVIEWER_UPDATE_NOTE = "Your extra packages could not be installed (Tools -> Install Python packages)." }
+            }
+        }
     }
 
     # 2) the viewer itself; keep the startup window until its window is open

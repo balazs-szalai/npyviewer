@@ -2,7 +2,7 @@
 
 import json
 import keyword
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .datapath import path_str, resolve
@@ -11,7 +11,8 @@ from .expressions import base_namespace, evaluate
 ROLES = ("none", "x", "y", "f")
 # "lines": one line per file; aggregates: one line from all files; "heatmap"
 AGGREGATES = ("mean", "mean_std", "median", "minmax", "sum", "mean_by_f")
-DISPLAYS = ("lines", *AGGREGATES, "heatmap")
+HEATMAPS = ("heatmap", "heatmap_proj")  # heatmap_proj: with the projections above and to the right
+DISPLAYS = ("lines", *AGGREGATES, *HEATMAPS)
 
 
 @dataclass
@@ -24,6 +25,13 @@ class Variable:
     col: int = 1                # subplot column (roles "y" and "x")
     display: str = "lines"      # "lines", an aggregate over files, or "heatmap" (role "y")
     heat_y: str = ""            # heatmap y axis: "" auto, ":name", ":index" or a variable name
+    compute: str = "auto"       # expressions: "auto", "per_file" or "all_files" (evaluation.py)
+    remember: bool = False      # keep results of earlier versions (expensive expressions)
+    cell: str = ""              # subplot name in a free layout (layout.py); "" = the first / Row-Col
+    axis: str = "left"          # "right": on the subplot's second y axis (free layouts)
+    split: str = ""             # role "y": one panel per group of files with the same value of this variable
+    only: str = ""              # role "y": drawn only for files where this variable is true
+    params: dict = field(default_factory=dict)  # gparam("name", ...) values: {name: {group label: text}}
 
     @property
     def is_expr(self) -> bool:
@@ -116,6 +124,14 @@ def from_json(text: str) -> list[Variable]:
                 col=int(d.get("col", 1)),
                 display=d.get("display", "lines") if d.get("display") in DISPLAYS else "lines",
                 heat_y=str(d.get("heat_y", "") or ""),
+                compute=d.get("compute", "auto") if d.get("compute") in ("auto", "per_file", "all_files") else "auto",
+                remember=bool(d.get("remember", False)),
+                cell=str(d.get("cell", "") or ""),
+                axis="right" if d.get("axis") == "right" else "left",
+                split=str(d.get("split", "") or ""),
+                only=str(d.get("only", "") or ""),
+                params={str(k): {str(a): str(b) for a, b in v.items()}
+                        for k, v in (d.get("params") or {}).items() if isinstance(v, dict)},
             ))
         except (KeyError, TypeError, ValueError):
             continue

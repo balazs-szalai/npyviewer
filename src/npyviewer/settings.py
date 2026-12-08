@@ -18,6 +18,11 @@ class Settings:
     remember_plot: bool = True      # restore the plot setup on next start
     load_threads: int = 8           # files loaded at the same time (1 = one after another)
     compute_threads: int = 0        # threads computing variables (0 = all cores)
+    compute_processes: int = -1     # helper processes for per-file Python work (-1 = cores - 1, 0 = none)
+
+    def processes(self) -> int:
+        from .procpool import auto_size
+        return auto_size() if self.compute_processes < 0 else self.compute_processes
 
     @classmethod
     def load(cls) -> "Settings":

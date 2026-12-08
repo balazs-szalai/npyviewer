@@ -382,12 +382,18 @@ def heatmap(ax, xs, rows, y, equal_height=False, log=False, duplicates="split", 
             strips += [(xs[i], rows[i], b[m], b[m + 1]) for m, i in enumerate(idx)]
 
     x0 = np.asarray(strips[0][0], dtype=float)
-    same_x = all(np.shape(s[0]) == x0.shape and np.allclose(s[0], x0, equal_nan=True) for s in strips)
+    same_x = all(s[0] is strips[0][0] or (np.shape(s[0]) == x0.shape and np.allclose(s[0], x0, equal_nan=True))
+                 for s in strips)
     contiguous = all(np.isclose(a[3], b[2]) for a, b in zip(strips, strips[1:]))
-    if same_x and contiguous:  # a single mesh (fast)
+    if same_x and contiguous:  # one grid
         yedges = [s[2] for s in strips] + [strips[-1][3]]
-        values = np.vstack([np.asarray(s[1], dtype=float) for s in strips])
-        mesh = ax.pcolormesh(edges(x0), yedges, values, shading="flat", **kwargs)
+        values = stack_rows([np.asarray(s[1], dtype=float) for s in strips])
+        xe = edges(x0)
+        if not log and np.all(np.diff(xe) > 0):  # drawn as an image: far faster than cell by cell
+            kw = {k: v for k, v in kwargs.items() if k not in ("shading", "edgecolors", "linewidth", "rasterized")}
+            mesh = ax.pcolorfast(xe, np.asarray(yedges, dtype=float), values, **kw)
+        else:
+            mesh = ax.pcolormesh(xe, yedges, values, shading="flat", **kwargs)
     else:  # different x grids or gaps: one mesh per strip
         for x, r, bottom, top in strips:
             mesh = ax.pcolormesh(edges(x), [bottom, top], np.asarray(r, dtype=float)[None, :],

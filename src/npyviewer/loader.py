@@ -1,5 +1,6 @@
 """Loading .npy / .npz files into plain Python / NumPy objects."""
 
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, wait
 # From the module that defines it: since Python 3.15, concurrent.futures itself
@@ -100,28 +101,55 @@ def load_many(paths, opts: LoadOptions, workers: int = 8, indices=None,
     paths = [Path(p) for p in paths]
     indices = list(range(len(paths))) if indices is None else list(indices)
     batch = BatchResult([None] * len(paths), [], [])
-    total, done = len(indices), 0
+    total = len(indices)
     if not indices:
         return batch
-    with ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="npyload") as pool:
-        futures = {pool.submit(load, paths[i], opts): i for i in indices}
-        pending = set(futures)
+    workers = max(1, int(workers))
+    # files in small groups per task: waiting on 13 000 single futures costs more than loading them
+    step = max(1, min(64, total // (workers * 8)))
+    groups = [indices[k:k + step] for k in range(0, total, step)]
+    counter = [0]
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def load_group(group):
+        out = []
+        for i in group:
+            if stop.is_set():
+                break
+            try:
+                out.append((i, load(paths[i], opts), None))
+            except PickleRequired:
+                out.append((i, None, "pickle"))
+            except Exception as e:  # noqa: BLE001 - reported to the user
+                out.append((i, None, f"{type(e).__name__}: {e}"))
+            with lock:
+                counter[0] += 1
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="npyload") as pool:
+        pending = {pool.submit(load_group, g) for g in groups}
         while pending:
             finished, pending = wait(pending, timeout=poll, return_when=FIRST_COMPLETED)
             for f in finished:
-                i = futures[f]
-                try:
-                    batch.results[i] = f.result()
-                except PickleRequired:
-                    batch.need_pickle.append(i)
-                except Exception as e:  # noqa: BLE001 - reported to the user
-                    batch.errors.append((i, f"{type(e).__name__}: {e}"))
-                done += 1
+                for i, result, error in f.result():
+                    if error is None:
+                        batch.results[i] = result
+                    elif error == "pickle":
+                        batch.need_pickle.append(i)
+                    else:
+                        batch.errors.append((i, error))
             if on_progress is not None:
-                on_progress(done, total)
+                on_progress(counter[0], total)
             if cancelled is not None and cancelled():
+                stop.set()
                 for f in pending:
-                    f.cancel()  # not started yet; running ones finish
+                    f.cancel()  # not started yet; running ones stop after their current file
+                for f in pending:
+                    if not f.cancelled():
+                        for i, result, error in f.result():
+                            if error is None:
+                                batch.results[i] = result
                 batch.cancelled = True
                 break
     batch.need_pickle.sort()

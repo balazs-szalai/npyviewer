@@ -155,6 +155,8 @@ _t("setup", "Plot setup: variables and roles", "plot setup variables role x y fi
 <tr><td>Row, Col</td><td>Which subplot a Y goes to (<a href="topic:layout">Layout</a>); Col also for X.</td></tr>
 <tr><td>Style</td><td><b>Lines</b> (one per file), an aggregate over the files such as <b>Mean of files</b>
   (<a href="topic:multi">Several files</a>), or a <b>Heatmap</b> variant (<a href="topic:heatmaps">Heatmaps</a>).</td></tr>
+<tr><td>Files</td><td>For a Y: all files, <b>split</b> into one panel per group, or <b>only</b> the files where a
+  variable is true (<a href="topic:groups">Working with groups</a>).</td></tr>
 <tr><td>Result</td><td>Shape and dtype for the file selected in the tree, or the error. With several files,
   <i>&#9888; 3/40 files</i> means it failed in 3 files &ndash; hover for details.</td></tr>
 </table>
@@ -173,7 +175,7 @@ _t("setup", "Plot setup: variables and roles", "plot setup variables role x y fi
 <a href="topic:settings">Settings</a>).</p>
 """),
 
-_t("expressions", "Expressions (computed variables)", "expression compute formula sqrt numpy function helper movavg db normalize deg d meta derived aggregate", """
+_t("expressions", "Expressions (computed variables)", "expression compute formula sqrt numpy function helper movavg db normalize deg d meta derived aggregate fmean scipy user", """
 <h1>Expressions</h1>
 <p>Click <b>+ Expression&hellip;</b> to compute a variable that is not in the file:</p>
 <p><img src="expression.png"></p>
@@ -185,7 +187,10 @@ _t("expressions", "Expressions (computed variables)", "expression compute formul
 <li><b>every NumPy function</b> without prefix: <code>sqrt, abs, arctan2, unwrap, angle, mean, gradient,
     cumsum, fft.fft, &hellip;</code> and <code>np.&hellip;</code>, <code>pi</code>, <code>e</code>, <code>j</code> (=1j);</li>
 <li><b>helpers</b>: <code>movavg(a, n)</code> moving average, <code>db(a)</code> = 20&middot;log10|a|,
-    <code>normalize(a)</code> to 0..1, <code>deg(a)</code>, <code>rad(a)</code>.</li>
+    <code>normalize(a)</code> to 0..1, <code>deg(a)</code>, <code>rad(a)</code>;</li>
+<li><b>functions over all files</b>: <code>fmean(y)</code>, <code>fmean(y, x)</code>, <code>fstd</code>, &hellip;
+    (<a href="topic:overfiles">over all files</a>);</li>
+<li><b>your own functions and imports</b> such as scipy (<a href="topic:user">User functions</a>).</li>
 </ul>
 <h2>Examples</h2>
 <table>
@@ -196,9 +201,10 @@ _t("expressions", "Expressions (computed variables)", "expression compute formul
 <tr><td><code>movavg(r, 50)</code></td><td>smoothed curve</td></tr>
 <tr><td><code>d['meta']['T_mK'] * 1e-3</code></td><td>a number from the metadata (e.g. as <a href="topic:heatmaps">file value</a>)</td></tr>
 <tr><td><code>max(abs(fft.rfft(signal)))</code></td><td>one number per file derived from the data</td></tr>
+<tr><td><code>signal - fmean(signal)</code></td><td>every file minus the average of all files</td></tr>
 </table>
-<p>Expressions are evaluated separately for every file. Your own helper functions can be added to
-<code>HELPERS</code> in <code>src/npyviewer/expressions.py</code> (<a href="topic:extend">Extending</a>).</p>
+<p>Expressions are evaluated for every file (many at once where possible, see <a href="topic:speed">Speed</a>).
+Your own functions go into <b>Tools &rarr; User functions</b> (<a href="topic:user">User functions</a>).</p>
 """),
 
 _t("layout", "Subplot layout and shared axes", "layout subplot grid row column sharex sharey share all axes zoom same range stack side by side", """
@@ -218,6 +224,55 @@ the subplots form a grid.</p>
 <p>In the Figure tab, <b>Share all x</b> gives every subplot the same x range, and <b>Share all y</b> the same
 y range &ndash; zooming or panning in one subplot then moves all of them. Useful when all subplots show the
 same kind of quantity; off by default.</p>
+<p class="tip">For spans, nested grids, per-subplot titles, ranges and log scales, a second y axis or sharing
+groups, use <a href="topic:freelayout">Figure &rarr; Layout&hellip;</a>.</p>
+"""),
+
+_t("freelayout", "Free subplot layouts (Layout…)", "layout mosaic grid span nested subplot title label limits range log aspect equal second y axis twin right axis share sharing group subplots arrangement repeat per group copies subsubplots block template", """
+<h1>Free subplot layouts</h1>
+<p>Beyond rows and columns: <b>Figure &rarr; Layout&hellip;</b> describes the arrangement as a small text grid.
+Every name is one subplot; repeating a name makes it span cells; <code>.</code> leaves a cell empty:</p>
+<pre>A A B
+A A C
+D D D</pre>
+<p>A subplot can be split into its own grid with a line <code>name = rows separated by /</code>:</p>
+<pre>A B
+C C
+C = c1 c2 / c3 c3</pre>
+<p><b>Row heights</b> and <b>Column widths</b> (e.g. <code>2 1</code>) set the relative sizes of the top grid.
+The preview shows the boxes while you type (click one to edit its settings). <b>From Row/Col</b> starts from the
+current arrangement; <b>Use Row/Col</b> (an empty grid) goes back to it.</p>
+<h2>Variables</h2>
+<p>With a free layout the Plot setup shows <b>Subplot</b> and <b>Y axis</b> instead of Row and Col: every Y is put
+into a subplot by name, on the <b>left</b> y axis or on a <b>right</b> one with its own scale. An X can belong to one
+subplot, or to <i>all subplots</i> that have no X of their own.</p>
+<h2>Per subplot</h2>
+<table>
+<tr><td>Title, X label, Y label</td><td>empty: automatic (the variables' names)</td></tr>
+<tr><td>X / Y min and max</td><td>the axis range; empty: automatic</td></tr>
+<tr><td>log x, log y, equal</td><td>logarithmic axes; equal scale on x and y</td></tr>
+<tr><td>share x, share y</td><td>a group name: subplots with the same name share that axis' range (zooming one zooms
+all); <i>Share all x/y</i> in the figure options still shares everything</td></tr>
+<tr><td>Right label, min, max, log</td><td>the second y axis</td></tr>
+</table>
+<h2>Repeating a block of subplots for every group of files</h2>
+<p>A split subplot can be drawn once <b>per group of files</b> &ndash; a small arrangement of subplots, copied for
+every frequency, temperature, &hellip; Each copy shows only its group's files. Example:</p>
+<pre>
+G
+S
+G = psd fit / resid resid
+</pre>
+<p>In <b>Repeat per group</b> below the grid, choose for <code>G</code> the variable with the group value (e.g.
+<code>freq1_Hz</code>) and how the copies are arranged: <i>side by side</i>, <i>below each other</i> or <i>in a
+grid</i> (with a number of columns, 0 = automatic). In the Plot setup put variables into <code>psd</code>,
+<code>fit</code> and <code>resid</code> as usual; <code>S</code> (not repeated) shows all files, e.g. a summary.
+The top subplots of every copy get the group in their title. The per-subplot settings apply to every copy; sharing
+groups work within a copy. Whether the same subplot shares its x / y range across the copies is the figure option
+<i>Panels share x / y</i>. Grouped values such as <code>fmean(y, by=freq1_Hz)</code> or a fit per group fit right
+in (see <a href="topic:groups">Working with groups of files</a>).</p>
+<p>The layout is stored with the figure options: it is remembered, saved with <a href="topic:saved">saved figures</a>,
+and exported scripts reproduce it.</p>
 """),
 
 _t("multi", "Several files: per file or averaged", "multiple files overlay compare colours colors colormap legend file colours cycle average mean median std sum min max aggregate combine band per file value", """
@@ -274,12 +329,18 @@ scripts do the same. (Heatmap rows use <i>x of first file</i> for <i>Same y: Ave
 column says <i>&#9888; k/n files</i> and the subplot lists the errors.</p>
 """),
 
-_t("heatmaps", "Heatmaps: one row per file", "heatmap colormap image rows file value temperature y axis equal height fill gaps same y duplicates average median split robust log colour", """
+_t("heatmaps", "Heatmaps: one row per file", "heatmap colormap image rows file value temperature y axis equal height fill gaps same y duplicates average median split robust log colour projections projection tomography marginal", """
 <h1>Heatmaps</h1>
 <p>Set the <b>Style</b> of a Y variable to a <b>Heatmap</b>: every file becomes one row, x comes from the
 column's X, and the colour shows the value. Files with different x grids work. (A 2-D array gives one row per
 array row.)</p>
 <p><img src="heatmap.png"></p>
+<h2>Heatmap + projections</h2>
+<p>The Style <b>Heatmap + projections</b> adds two small plots to the heatmap's subplot: above it the mean over
+its rows along x, to its right the mean of every row at the row's y position (e.g. the temperature) &ndash;
+like a tomography image with its projections. Its y axis follows the heatmap style chosen before (auto, a
+variable, file names&hellip;). Several of these can be put next to each other or below each other with
+Row and Col like any subplot. (Exported scripts draw the heatmap without the projections.)</p>
 <h2>What the y axis shows</h2>
 <p>The Style dropdown chooses it:</p>
 <ul>
@@ -357,7 +418,7 @@ _t("options", "Figure options", "figure options grid legend log style markers co
 <p>All options are remembered between sessions.</p>
 """),
 
-_t("export", "Exporting a figure as a Python script", "export script python reproducible matplotlib code fine tuning savefig standalone", """
+_t("export", "Exporting a figure as a Python script", "export script python reproducible matplotlib code fine tuning savefig standalone user functions fmean", """
 <h1>Exporting a figure as a Python script</h1>
 <p><b>Export script&hellip;</b> in the Figure tab (or File &rarr; Export figure as Python script, Ctrl+E) saves a
 <code>.py</code> file that draws the current figure. It does <b>not</b> need NPY Viewer &ndash; only numpy and
@@ -381,27 +442,65 @@ for i, v in enumerate(data):
 <p>It reproduces the layout and shared axes, colours per file, colormaps and colorbars, heatmaps (with the
 viewer's own <code>heatmap()</code> function copied in), log axes, legends and the figure size you see.
 Axis names are readable: <code>ax_r2c1</code> is row 2, column 1.</p>
+<p>Your <a href="topic:user">user functions</a> are copied into the script when an expression uses them, and
+<a href="topic:overfiles">fmean &amp; co.</a> work there as well (the script then runs <code>compute()</code> over all
+files a few times: first to collect the values, then with the averages).</p>
 """),
 
-_t("speed", "Speed and large datasets", "performance speed fast slow cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise", """
+_t("speed", "Speed and large datasets", "performance speed fast slow cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise processes multiprocessing helper shared memory gil", """
 <h1>Speed and large datasets</h1>
-<h2>Only what changed is computed</h2>
-<p>Every computed variable is remembered per file. What is recomputed after a change:</p>
+<h2>One result per variable, only what changed is computed</h2>
+<p>Every variable has <b>one result for all loaded files</b>: a stacked array with one row per file where the files
+allow it (otherwise one value per file). Only the <b>current</b> setup is kept &ndash; with large data, keeping old
+versions would soon fill the memory. What is computed after a change:</p>
 <table>
-<tr><th>You change</th><th>Recomputed</th></tr>
+<tr><th>You change</th><th>Computed</th></tr>
 <tr><td>a role, row/column, style, figure option, the selected file</td><td>nothing</td></tr>
-<tr><td>an expression</td><td>that expression and the expressions that use it</td></tr>
+<tr><td>an expression</td><td>that expression and the expressions that use it (the old results are freed)</td></tr>
 <tr><td>a variable's name</td><td>nothing (expressions that use it are renamed too)</td></tr>
-<tr><td>which files are ticked</td><td>only files that were not computed before</td></tr>
-<tr><td>Reload (F5)</td><td>everything (the data may have changed)</td></tr>
+<tr><td>which files are ticked</td><td>nothing &ndash; all loaded files are computed, ticking only selects them
+(only <a href="topic:overfiles">fmean &amp; co.</a> are recomputed: they depend on the ticked files)</td></tr>
+<tr><td>Add files / Add folders</td><td>only the new files, appended to the results</td></tr>
+<tr><td>Reload (F5), Open, closing files</td><td>everything (the data may have changed)</td></tr>
 </table>
-<p>Values of the previous setup are kept as well, so undoing a change is instant. Closing or reloading files
-frees their values.</p>
+<h2>Per expression: how it is computed, and remembering</h2>
+<p>In the expression dialog (<b>+ Expression&hellip;</b>, or double-click an expression):</p>
+<ul>
+<li><b>Computation: Automatic</b> (default) &ndash; element-wise expressions and functions along rows run for all
+files at once, everything else per file (always correct). <b>Per file</b> forces the latter.
+<b>All files at once (as written)</b> evaluates the expression once on the stacked data: every file is a row,
+per-file numbers are a column of shape (files, 1), and the result must keep one row per file &ndash; e.g.
+<code>y - y.mean(axis=-1, keepdims=True)</code>. Useful for functions the viewer does not recognise but that work
+along the last axis.</li>
+<li><b>Remember earlier results</b> &ndash; for expensive expressions: their results for earlier versions are kept,
+so changing a parameter back is instant. Costs memory (at most 24 earlier results are kept).</li>
+</ul>
 <h2>Many cores</h2>
 <p>Files &ndash; and, within a file, expressions that do not depend on each other &ndash; are computed at the same
 time by a pool of threads (<a href="topic:settings">Settings</a> &rarr; <i>Parallel computing</i>, default: all
 cores). Threads share the data without copying it, and NumPy works outside Python's interpreter lock during
 heavy operations, so large arrays really use the cores. Very cheap operations on small arrays gain less.</p>
+<h2>Helper processes: Python work on all cores</h2>
+<p>Work that is Python rather than NumPy &ndash; an expression computed file by file (a fit per file, a loop, a
+comprehension, a user function without <code>@elementwise</code>/<code>@rowwise</code>), or once per group &ndash;
+holds Python's interpreter lock, so threads can only take turns. For that NPY Viewer starts <b>helper
+processes</b> (<a href="topic:settings">Settings</a> &rarr; <i>Per-file Python work</i>, default: one per core but
+one), each with its own Python. They start in the background when the viewer opens.</p>
+<ul>
+<li>The data is not copied to them: the stacked file data and the results of batched expressions live in
+<b>shared memory</b>, and a helper reads its rows in place. Results of the same shape are written by the helpers
+straight into one shared result array.</li>
+<li>The viewer first computes one file itself to see what it costs; cheap expressions stay in threads (sending them
+would cost more than it saves). Files go in chunks to whichever helper is free; when all are busy, the threads
+compute chunks themselves.</li>
+<li><b>Loading</b> many files (64 or more) also happens in the helpers: each reads a share of the files, and their
+same-shaped arrays are copied straight into the shared stacks &ndash; unpickling thousands of dict files no longer
+waits for one core.</li>
+<li>Hover over the status bar after a computation: <i>per file, in helper processes</i> shows where it ran, and the
+CPU time includes the helpers. If a helper fails (e.g. a crash in your own code), its chunk is computed in the
+viewer itself and a new helper is started.</li>
+<li>Your <a href="topic:user">user functions</a> are loaded in the helpers too (and again when you change them).</li>
+</ul>
 <h2>Many small files</h2>
 <p>With thousands of small files, each single computation takes only microseconds, and Python's own per-file
 work would dominate (no number of threads helps with that). So:</p>
@@ -423,9 +522,13 @@ same length) there: <code>fft.fft</code>, <code>fft.rfft</code>, <code>fft.irfft
 <code>y.max()</code>, <code>argmax(y)</code>, <code>median(y)</code>, and picking points: <code>y[::10]</code>,
 <code>y[-1]</code>. Example: <code>abs(fft.rfft(y - mean(y)))**2</code>. These are cut only between files, never
 inside one.</li>
-<li>The work is cut into small blocks of about half a million values, handed to whichever thread is free and
-written into one result array. Small blocks keep intermediate results in the processor's cache, and a single
-very large file is split along its points, so it uses all threads too.</li>
+<li>The work is cut into small blocks of about half a million values (at least about four per thread), handed to
+whichever thread is free and written into one result array. Small blocks keep intermediate results in the
+processor's cache, and a single very large file is split along its points, so it uses all threads too.</li>
+<li>The viewer remembers which values are rows of one stacked array, so a chain of batched expressions goes from
+stacked array to stacked array without looking at every file in between.</li>
+<li>Your own functions can take part: mark them <code>@elementwise</code> or <code>@rowwise</code>
+(<a href="topic:user">User functions</a>).</li>
 <li>Everything else (<code>movavg</code>, <code>convolve</code>, indexing with a variable, <code>d['a']</code>,
 arrays of different lengths, &hellip;) is computed file by file, exactly as before. The results are the
 same either way.</li>
@@ -441,13 +544,165 @@ recompute them.</p>
 bar shows <i>Computing 37 / 120</i> with a <b>Cancel</b> button (the figure then keeps its previous state).
 Afterwards the status bar says how long it took and <b>how many threads were busy on average</b> &ndash; close
 to 1 means the work could not be spread (e.g. one long chain of expressions, or Python-level work that holds
-the interpreter lock). If you
+the interpreter lock). <b>Hover over the status bar</b> for the details of the last computation: the parallel
+CPU time, the single-threaded bookkeeping, and for every variable <i>how</i> it was computed (all files at once
+element-wise, along rows, over all files, or per file) &ndash; the place to look when something is slower than
+expected. If you
 change something meanwhile, the outdated computation stops and the new one starts &ndash; values that were already
 finished are kept and not computed again.</p>
-<p class="tip">With very many points per line, drawing the figure itself (matplotlib) can take a while too &ndash;
-especially shaded bands (<i>Mean &plusmn; std</i>, <i>Min&ndash;max</i>) of noisy data. Plotting every n-th point,
-e.g. <code>r[::100]</code> against <code>t[::100]</code>, makes it much faster. With large data, legends are placed
-in the upper right corner instead of searching for the emptiest spot (that search alone can take seconds).</p>
+<h2>Drawing the figure</h2>
+<ul>
+<li><b>Long lines</b> are drawn as their outline per pixel column (from the lowest to the highest point in it):
+on screen that looks exactly like the full line, but is many times faster. Zooming in shows more detail, down to
+the real points.</li>
+<li><b>Many files' lines</b> of a variable are drawn as one object; with very many (thousands of lines), they are
+drawn by <b>helper processes on all cores</b> (<i>Drawing 13000 lines on 12 cores&hellip; Cancel</i>) and shown as
+one image in the live figure, drawn again after zooming, panning or resizing. The window stays usable meanwhile.</li>
+<li><b>Heatmaps</b> whose rows share one x grid are drawn as an image (fast at any size).</li>
+<li>The figure is built and drawn <b>in the background</b>: until it is ready the previous picture stays, and slow
+figures show <i>Drawing the figure&hellip; Cancel</i>.</li>
+</ul>
+"""),
+
+_t("overfiles", "Functions over all files: fmean, fstd, ...", "fmean fstd fmedian fminimum fmaximum fsum fcount fstack by group groupby stacked array average mean over files subtract background reference variable aggregate expression", """
+<h1>Functions over all files</h1>
+<p>Averages over files can also be <b>variables</b>, usable in other expressions and plotted like any other:</p>
+<table>
+<tr><th>Expression</th><th>Gives</th></tr>
+<tr><td><code>fmean(y)</code></td><td>the mean of <code>y</code> over all files in the figure, point by point (the files
+must have the same length) &ndash; the same array for every file</td></tr>
+<tr><td><code>y - fmean(y)</code></td><td>every file minus the average curve</td></tr>
+<tr><td><code>fmean(y, x)</code></td><td>with x: the files are put on a common x grid, averaged there, and every
+file sees the result at its own x (NaN outside the grid)</td></tr>
+<tr><td><code>fmean(y, x, grid="union")</code></td><td>grid: <code>"first"</code> (x of the first file, the default),
+<code>"union"</code> (evenly spaced over all files' ranges) or <code>"overlap"</code> (only where all files have data)
+&ndash; as <i>Average on</i> in the figure</td></tr>
+<tr><td><code>fstd</code>, <code>fmedian</code>, <code>fminimum</code>, <code>fmaximum</code>, <code>fsum</code>,
+<code>fcount</code></td><td>likewise: standard deviation (population, ddof=0), median, minimum, maximum, sum, and how
+many files have a value at each point</td></tr>
+<tr><td><code>fmean(abs(fft.rfft(y)))</code></td><td>the argument can be any expression</td></tr>
+<tr><td><code>y / fmaximum(abs(y))</code></td><td>normalise every file by the largest value of all files</td></tr>
+</table>
+<h2>Groups of files: by=</h2>
+<table>
+<tr><td><code>fmean(y, by=T)</code></td><td>the mean within groups of files with the same <code>T</code> (any expression
+per file: a number, a string, a whole array) &ndash; every file sees its group's result</td></tr>
+<tr><td><code>fmean(y, by=x)</code></td><td>groups of files with exactly the same x values</td></tr>
+<tr><td><code>fmean(y, x, by=T)</code></td><td>with x: within each group on a common grid</td></tr>
+</table>
+<p>A grouped variable is drawn once per group (&ldquo;group 1 (12 files)&rdquo;, &hellip;); as a heatmap, one row per
+group.</p>
+<h2>The stacked array itself: fstack</h2>
+<p><code>fstack(y)</code> is the array of all files' values, one row per file (files &times; points) &ndash; for your
+own calculations over files: <code>fstack(y).std(axis=0)</code>, <code>np.linalg.svd(fstack(y))</code>, &hellip;
+As a heatmap it is drawn as it is. <code>fstack(y, by=T)</code> gives every file the stack of just its own group.</p>
+<p>All these functions also take <code>where=</code>: only files where it is true count, e.g.
+<code>fmean(y, where=T &lt; 4)</code>. More tools for groups &ndash; group numbers, panels per group, per-group
+parameters &ndash; in <a href="topic:groups">Working with groups of files</a>.</p>
+<h2>Chaining</h2>
+<p>An expression whose inputs are all the same for every file (like <code>r = fmean(...)</code>) is computed
+<b>once</b> and is itself the same for all files: <code>r - 5</code>, <code>r * fstd(y)</code> or <code>r.max()</code>
+stay one curve or one number. Likewise, after <code>m = fmean(y, by=T)</code> an expression using <code>m</code> is
+computed <b>once per group</b>: e.g. a fit <code>m - lorentz(f, *opt.curve_fit(lorentz, f, m, p0=[...])[0])</code>
+runs once for each group, not once for each file. Other per-file inputs of such an expression (like a frequency
+axis every file has its own copy of) are compared by their values.</p>
+<p>Missing values (NaN, or outside a file's x range) do not count. Only the files ticked for the figure take part;
+ticking or unticking files recomputes these values. A variable that is the same for all files (like
+<code>fmean(y)</code>) is drawn <b>once</b>, labelled &ldquo;(all files)&rdquo;, not once per file.</p>
+<p class="tip"><code>fminimum</code>/<code>fmaximum</code> are not called fmin/fmax because NumPy's own
+<code>fmin(a, b)</code>/<code>fmax(a, b)</code> (element-wise minimum/maximum of two arrays) keep working.</p>
+<p>The expression preview (+ Expression&hellip;) uses all ticked files for these. Exported scripts compute them too
+(<a href="topic:export">Export</a>).</p>
+"""),
+
+_t("groups", "Working with groups of files", "group groups groupby split panels facet subplot per group only filter where select subset fgroup fvalues gparam parameter p0 fit start values table frequency", """
+<h1>Working with groups of files</h1>
+<p>Files often come in groups &ndash; e.g. measurements at a few frequencies. A <b>group</b> is all files with the
+same value of something per file (a number, a string, even a whole array). These tools work with groups
+explicitly; all of them only count the files ticked for the figure.</p>
+<h2>In expressions</h2>
+<table>
+<tr><th>Expression</th><th>Gives every file</th></tr>
+<tr><td><code>fmean(y, by=freq)</code></td><td>the mean of its group (any f-function, see
+<a href="topic:overfiles">Functions over all files</a>)</td></tr>
+<tr><td><code>fstack(y, by=freq)</code></td><td>its group's files stacked: one row per file of the group &ndash; work
+on a whole group at once, e.g. <code>fstack(y, by=freq).std(axis=0)</code></td></tr>
+<tr><td><code>fmean(y, where=freq &lt; 150000)</code></td><td>the mean over only the files where the condition holds
+(<code>where=</code> works with every f-function and together with <code>by=</code>)</td></tr>
+<tr><td><code>fgroup(freq)</code></td><td>the number of its group: 0, 1, 2, &hellip; in order of the values &ndash;
+e.g. <code>[0.5, 1, 2][fgroup(freq)]</code> picks a value per group</td></tr>
+<tr><td><code>fvalues(freq)</code></td><td>the sorted distinct values (the same array for every file)</td></tr>
+<tr><td><code>gparam("p0", freq, default=[145000, 120, 1000])</code></td><td>a value you set per group in a table (below)
+</td></tr>
+</table>
+<p>Anything computed from grouped values is computed <b>once per group</b>, not once per file (see
+<i>Chaining</i> in <a href="topic:overfiles">Functions over all files</a>).</p>
+<h2>Per-group parameters: gparam and Tools &rarr; Group parameters</h2>
+<p>For values you want to tune by hand for each group &ndash; typically the start values of a fit:</p>
+<pre>
+f_FS        = ...
+m           = fmean(FS_psd, by=freq1_Hz)
+p0          = gparam("p0", freq1_Hz, default=[145000, 120, 1000])
+residual    = m - lorentz(f_FS, *opt.curve_fit(lorentz, f_FS, m, p0=p0)[0])
+</pre>
+<p><b>Tools &rarr; Group parameters</b> (Ctrl+G) lists every group of every <code>gparam</code> with a value cell.
+Type a Python expression (e.g. <code>[146000, 90, 800]</code>); an empty cell uses the default. Every change
+recomputes what depends on it, and the figure updates. The values are stored in the variable that uses
+<code>gparam</code>, so they are saved with the plot setup, in saved figures and in exported scripts. Groups whose
+files are not ticked keep their values (shown grey).</p>
+<h2>In the figure: Plot setup &rarr; Files</h2>
+<p>The <b>Files</b> column of every Y variable chooses which files it is drawn for:</p>
+<ul>
+<li><b>Split into panels by &lt;variable&gt;</b>: its subplot becomes one panel per group (in a small grid inside the
+subplot, titled e.g. &ldquo;freq1_Hz = 145000&rdquo;); each panel shows only that group's files.
+Whether the panels share x and y is set by the figure options <i>Panels share x / y</i>. Works with the Row/Col grid and with
+<a href="topic:freelayout">free layouts</a> (the panels then take the subplot's title, limits and second y axis).
+</li>
+<li><b>Only files where &lt;variable&gt; is true</b>: drawn just for those files. Make the condition with an
+expression, e.g. <code>sel = freq1_Hz == 145000</code>, and put the variable in its own subplot &ndash; this way you
+place groups by hand.</li>
+</ul>
+<p>Lines, averages and heatmaps all respect the split and the filter.</p>
+<h2>Several subplots per group</h2>
+<p>To get a whole arrangement of subplots for every group (e.g. spectrum + fit, heatmap and residual, copied for each
+frequency), use a block repeated per group in <a href="topic:freelayout">Layout&hellip;</a>.</p>
+"""),
+
+_t("user", "User functions and Python packages (scipy, ...)", "user functions own python script import scipy package install pip uv module def decorator elementwise rowwise reduces custom library", """
+<h1>User functions and Python packages</h1>
+<h2>Your own functions</h2>
+<p><b>Tools &rarr; User functions</b> (Ctrl+U) opens a Python file of your own. Everything it defines without a
+leading underscore can be used in every expression: functions, imported modules, constants.</p>
+<pre>import numpy as np
+import scipy.signal as sig
+from npyviewer.user import elementwise, rowwise
+
+def lowpass(y, cutoff, order=4):
+    b, a = sig.butter(order, cutoff)
+    return sig.filtfilt(b, a, y)</pre>
+<p>Then e.g. <code>lowpass(y, 0.05)</code> or <code>sig.detrend(y)</code> in an expression. <b>Save and use</b>
+(Ctrl+S) checks the code first; with an error nothing changes and the message is shown. Expressions using these
+names are recomputed when the file changes.</p>
+<p>The file is stored in your user profile (Windows: <code>%APPDATA%\\npyviewer\\user_functions.py</code>), so
+program updates never touch it; each computer has its own. Exported scripts include it.</p>
+<h2>Fast for many files: @elementwise and @rowwise</h2>
+<p>A plain function is called once per file &ndash; always correct. A decorator lets the viewer call it once for
+all files on their stacked data instead (<a href="topic:speed">Speed</a>):</p>
+<table>
+<tr><th>Decorator</th><th>Promise</th><th>Example</th></tr>
+<tr><td><code>@elementwise</code></td><td>works point by point</td><td><code>limit * np.tanh(x / limit)</code></td></tr>
+<tr><td><code>@rowwise</code></td><td>works along the last axis: a 2-D array (one row per file) gives one row per
+file; also works for one 1-D array</td><td><code>sig.savgol_filter(y, 11, 3, axis=-1)</code>,
+<code>sig.filtfilt(b, a, y, axis=-1)</code></td></tr>
+<tr><td><code>@rowwise(reduces=True)</code></td><td>like @rowwise, but one number per row</td><td><code>np.max(abs(y), axis=-1)</code></td></tr>
+</table>
+<p>Write such functions with <code>axis=-1</code>. If a promise turns out wrong the viewer notices most mistakes and
+falls back to per file.</p>
+<h2>Installing packages</h2>
+<p><b>Tools &rarr; Install Python packages</b>: type e.g. <code>scipy</code> and press Install. They go into the
+viewer's own Python (the <code>.venv</code> folder, via uv) and can be imported at once, no restart needed. The list
+is remembered for this computer and installed again automatically when the environment is rebuilt (e.g. after an
+update that changes the Python version).</p>
 """),
 
 _t("settings", "Settings", "settings preferences pickle ask mmap memory map large files encoding max items precision remember", """
@@ -462,6 +717,9 @@ _t("settings", "Settings", "settings preferences pickle ask mmap memory map larg
 <tr><td>Float precision</td><td>Digits in the Table and Info tabs.</td></tr>
 <tr><td>Parallel computing</td><td>How many threads compute the plot variables (default <i>auto</i>: one per CPU
   core). See <a href="topic:speed">Speed and large datasets</a>.</td></tr>
+<tr><td>Per-file Python work</td><td>How many helper processes compute what threads cannot share (expressions file
+  by file, fits, loops) and load many files (default <i>auto</i>: one per core but one; 0 = threads only). See
+  <a href="topic:speed">Speed and large datasets</a>.</td></tr>
 <tr><td>Parallel file loading</td><td>How many files are read at the same time (default 8; 1 = one after another).
   Much faster for many files on network or ssh-mounted folders, where every file costs a few round trips &ndash;
   try 16&ndash;32 there.</td></tr>
@@ -482,6 +740,8 @@ _t("keys", "Keyboard shortcuts", "keyboard shortcuts keys hotkeys", """
 <tr><td>F5</td><td>Reload all files</td></tr>
 <tr><td>Ctrl+E</td><td>Export the figure as a Python script</td></tr>
 <tr><td>Ctrl+Shift+S</td><td>Save the figure (plot setup and options) under a name</td></tr>
+<tr><td>Ctrl+U</td><td>User functions</td></tr>
+<tr><td>Ctrl+G</td><td>Group parameters (values of gparam per group)</td></tr>
 <tr><td>Ctrl+Q</td><td>Quit</td></tr>
 <tr><th colspan="2">In the tree</th></tr>
 <tr><td>X</td><td>Use the selected item as X axis</td></tr>

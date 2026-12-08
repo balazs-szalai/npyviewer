@@ -13,9 +13,14 @@ from ..introspect import (
 COLUMNS = ["Name", "Type", "Shape", "dtype", "Preview"]
 
 
+def item_texts(obj: Any) -> list[str]:
+    """Type, shape, dtype and preview columns (can be computed in a background thread)."""
+    return [type_name(obj), shape_str(obj), dtype_str(obj), preview(obj)]
+
+
 class NodeItem(QTreeWidgetItem):
-    def __init__(self, name: str, key: Any, obj: Any):
-        super().__init__([name, type_name(obj), shape_str(obj), dtype_str(obj), preview(obj)])
+    def __init__(self, name: str, key: Any, obj: Any, texts: list[str] | None = None):
+        super().__init__([name] + (texts if texts is not None else item_texts(obj)))
         self.key = key
         self.obj = obj
         self.dataset: Dataset | None = None  # set on top-level (file) items
@@ -80,26 +85,34 @@ class DataTree(QTreeWidget):
     def add_dataset(self, ds: Dataset, expand: bool = False) -> None:
         self.add_datasets([ds], expand=expand)
 
-    def add_datasets(self, datasets: list[Dataset], expand: bool = False) -> None:
-        """Add files at once (resizing the columns only once - fast for many files)."""
+    def add_datasets(self, datasets: list[Dataset], expand: bool = False, progress=None) -> None:
+        """Add files at once (resizing the columns only once - fast for many files).
+
+        progress(): optional, called now and then (e.g. to keep the window repainting).
+        Texts precomputed in ds.tree_texts (see main_window) are used if present."""
         if not datasets:
             return
         self.blockSignals(True)
         roots = []
-        for ds in datasets:
-            root = NodeItem(ds.path.name, None, ds.data)
+        for k, ds in enumerate(datasets):
+            root = NodeItem(ds.path.name, None, ds.data, getattr(ds, "tree_texts", None))
             root.dataset = ds
             root.setToolTip(0, str(ds.path))
             root.setFlags(root.flags() | Qt.ItemIsUserCheckable)
             root.setCheckState(0, Qt.Checked if ds.enabled else Qt.Unchecked)
             roots.append(root)
+            if progress is not None and k % 500 == 499:
+                progress()
         self._keepalive.extend(roots)
         self.addTopLevelItems(roots)
         self.blockSignals(False)
+        if progress is not None:
+            progress()
         if expand:
             roots[0].setExpanded(True)
         if self.currentItem() is None:
             self.setCurrentItem(roots[0])
+        self.header().setResizeContentsPrecision(500)  # sizes from 500 rows, not 13 000
         for col in range(4):
             self.resizeColumnToContents(col)
 

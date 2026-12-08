@@ -16,9 +16,9 @@ from typing import Any
 
 import numpy as np
 
-from . import __version__, heatmap_core
+from . import __version__, expressions, fileagg, heatmap_core, layout, userscript
 from .expressions import HELPERS, expression_names
-from .plotspec import AGGREGATES, Variable
+from .plotspec import AGGREGATES, HEATMAPS, Variable
 from .render import AGG_GRID_MODES, AGGREGATE_LABELS, HEAT_DUPLICATE_MODES, LINESTYLES, MAX_LEGEND_ENTRIES, STYLES, PlotOptions
 
 INDENT = "    "
@@ -51,14 +51,120 @@ class _Raw(str):
     """A keyword value written as code, not as a literal."""
 
 
+def _file_function_depth(expr: str) -> int:
+    """How deeply fmean & co. are nested in an expression (0: not used)."""
+    import ast
+    if not fileagg.uses_file_functions(expr):
+        return 0
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError:
+        return 0
+
+    def depth(node):
+        inner = max((depth(c) for c in ast.iter_child_nodes(node)), default=0)
+        is_f = isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in fileagg.FUNCTIONS
+        return inner + 1 if is_f else inner
+    return depth(tree)
+
+
+def _add_over_files(s, depth: int, params: dict | None = None) -> None:
+    """fmean & co. for the script: compute() runs over all files in passes; each
+    pass records the functions' arguments, then the aggregates are computed."""
+    fns = [heatmap_core._same_grid, heatmap_core.resample, heatmap_core._steps, heatmap_core.common_grid,
+           heatmap_core.rows_view, heatmap_core.stack_rows, heatmap_core._on_grid, heatmap_core._block_stats,
+           heatmap_core.merge_accumulated, heatmap_core.accumulate, fileagg.over_files,
+           fileagg._from_accumulated, fileagg.at_file, fileagg.group_key, fileagg.over_files_by,
+           fileagg.group_label, fileagg._sort_key, fileagg.groups_of, fileagg.group_values]
+    s.add("# " + "-" * 60 + " functions over all files")
+    s.add("import warnings")
+    for fn in fns:
+        s.blank(2)
+        s.add(*inspect.getsource(fn).rstrip().split("\n"))
+    s.blank(2)
+    s.add("class _OverFiles:",
+          f'{INDENT}"""fmean(y[, x]) & co.: compute() runs over all files a few times; each run',
+          f"{INDENT}records the arguments of every call (by its order within compute()), then",
+          f'{INDENT}the aggregates are computed. Until then the calls give NaN of the right shape."""',
+          f"{INDENT}args, results, call, file = {{}}, {{}}, 0, 0",
+          "",
+          f"{INDENT}def __call__(self, how, y, x=None, grid='first', by=None, where=None):",
+          f"{INDENT*2}key = (self.call, how, grid)",
+          f"{INDENT*2}self.call += 1",
+          f"{INDENT*2}self.args.setdefault(key, []).append((y, x, by, where))",
+          f"{INDENT*2}if key in self.results:",
+          f"{INDENT*3}x0, result = self.results[key][self.file]",
+          f"{INDENT*3}return at_file(x0, result, x)",
+          f"{INDENT*2}if how == 'group':",
+          f"{INDENT*3}return 0",
+          f"{INDENT*2}return np.full(np.shape(y), np.nan) if how != 'values' else np.atleast_1d(y)",
+          "",
+          f"{INDENT}def aggregate(self, key, args):",
+          f"{INDENT*2}how = key[1]",
+          f"{INDENT*2}keep = [k for k, a in enumerate(args) if a[3] is None or bool(np.ravel(a[3])[0])]  # where=",
+          f"{INDENT*2}ys = [args[k][0] for k in keep]",
+          f"{INDENT*2}if how == 'values':  # fvalues(): the sorted distinct values",
+          f"{INDENT*3}return [(None, group_values(ys))] * len(args)",
+          f"{INDENT*2}if how == 'group':  # fgroup(): the number of the file's group",
+          f"{INDENT*3}index = {{k: g for g, (k, _, _) in enumerate(groups_of(ys))}}",
+          f"{INDENT*3}return [(None, index.get(group_key(a[0]), -1)) for a in args]",
+          f"{INDENT*2}xs = [args[k][1] for k in keep] if args[0][1] is not None else None",
+          f"{INDENT*2}if args[0][2] is not None:  # by=: within groups of files",
+          f"{INDENT*3}per_file = over_files_by(how, ys, xs, [args[k][2] for k in keep], key[2])",
+          f"{INDENT*3}found = {{group_key(args[k][2]): r for k, r in zip(keep, per_file)}}",
+          f"{INDENT*3}return [found.get(group_key(a[2]), (None, np.nan)) for a in args]",
+          f"{INDENT*2}return [over_files(how, ys, xs, key[2])] * len(args)")
+    s.blank(2)
+    s.add("_over = _OverFiles()")
+    for f in fileagg.FUNCTIONS:
+        if f == "fstack":
+            s.add(f"def {f}(y, by=None, where=None): return _over('stack', y, by=by, where=where)")
+        elif f in ("fgroup", "fvalues"):
+            s.add(f"def {f}(value, where=None): return _over({fileagg._HOW[f]!r}, value, where=where)")
+        elif f == "gparam":
+            continue  # a plain function (below the variables)
+        else:
+            s.add(f"def {f}(y, x=None, grid='first', by=None, where=None): "
+                  f"return _over({fileagg._HOW[f]!r}, y, x, grid, by, where)")
+    if params is not None:
+        s.blank(2)
+        s.add("# gparam(): the values per group (Tools -> Group parameters in the viewer)",
+              "GROUP_PARAMS = {")
+        for name, table in params.items():
+            s.add(f"{name!r}: {{", indent=1)
+            for label, text in table.items():
+                s.add(f"{label!r}: {text!r},", indent=2)
+            s.add("},", indent=1)
+        s.add("}", "", "",
+              "def gparam(name, value, default=None):",
+              f'{INDENT}"""The value of `name` for the group with this value (texts are Python expressions)."""',
+              f"{INDENT}text = GROUP_PARAMS.get(name, {{}}).get(group_label(value))",
+              f"{INDENT}return default if text is None else eval(text, globals())")
+    s.blank(2)
+    s.add("def compute_all(raw):",
+          f"{INDENT}for _ in range({depth}):  # = how deeply fmean & co. are nested",
+          f"{INDENT*2}_over.args = {{}}",
+          f"{INDENT*2}for k, d in enumerate(raw):",
+          f"{INDENT*3}_over.call, _over.file = 0, k",
+          f"{INDENT*3}compute(d)",
+          f"{INDENT*2}_over.results = {{key: _over.aggregate(key, args) for key, args in _over.args.items()}}",
+          f"{INDENT}out = []",
+          f"{INDENT}for k, d in enumerate(raw):",
+          f"{INDENT*2}_over.call, _over.file = 0, k",
+          f"{INDENT*2}out.append(compute(d))",
+          f"{INDENT}return out")
+    s.blank(2)
+
+
 # ---------------------------------------------------------------- exporter ---
 class _Script:
     def __init__(self):
         self.lines: list[str] = []
+        self.base = 0  # extra indent (inside a loop over split panels)
 
     def add(self, *lines: str, indent: int = 0) -> None:
         for line in lines:
-            self.lines.append(INDENT * indent + line if line else "")
+            self.lines.append(INDENT * (indent + self.base) + line if line else "")
 
     def blank(self, n: int = 1) -> None:
         self.lines.extend([""] * n)
@@ -91,6 +197,7 @@ def export_script(
     np_names: list[str] = []
     helpers: list[str] = []
     need_j = False
+    user_used = False
     root_keys = set()
     for ds in files:
         if isinstance(ds.data, dict):
@@ -105,11 +212,15 @@ def export_script(
                 if n in root_keys:
                     if n not in top_keys:
                         top_keys.append(n)
+                elif n in expressions.USER_NAMES:
+                    user_used = True
                 elif n in HELPERS:
                     if n not in helpers:
                         helpers.append(n)
                 elif n == "j":
                     need_j = True
+                elif n in fileagg.FUNCTIONS:
+                    pass  # defined with the functions over all files
                 elif n in ("pi", "e") or (hasattr(np, n) and not n.startswith("_") and n != "np"):
                     if n not in np_names:
                         np_names.append(n)
@@ -125,7 +236,7 @@ def export_script(
           "  2. compute() - the plot variables of one file",
           "  3. the figure - plain matplotlib",
           '"""')
-    s.add("import warnings" if any(v.display == "heatmap" or v.display in AGGREGATES for v in ys) else "",
+    s.add("import warnings" if any(v.display in HEATMAPS or v.display in AGGREGATES for v in ys) else "",
           "from pathlib import Path", "",
           "import matplotlib.pyplot as plt", "import numpy as np")
     s.add("from matplotlib.cm import ScalarMappable",
@@ -154,6 +265,11 @@ def export_script(
         s.add("j = 1j")
     if helpers or need_j:
         s.blank()
+    if user_used:
+        s.add("# " + "-" * 50 + " your user functions (Tools -> User functions)")
+        s.add(*userscript.source_for_export().rstrip().split("\n"))
+        s.add("# " + "-" * 50 + " end of your user functions")
+        s.blank(2)
 
     # -------- files and loading
     s.add("# " + "-" * 70 + " files")
@@ -198,7 +314,18 @@ def export_script(
     else:
         s.add("return {}", indent=1)
     s.blank(2)
-    s.add("data = [compute(load(f)) for f in FILES]  # one dict of variables per file")
+    agg_depth = max((_file_function_depth(v.expr) for v in variables if v.is_expr), default=0)
+    if agg_depth:
+        uses_gparam = any(v.is_expr and "gparam" in v.expr for v in variables)
+        params = {}
+        for v in variables:
+            for name, table in (getattr(v, "params", None) or {}).items():
+                params.setdefault(name, {}).update(table)
+        _add_over_files(s, agg_depth, params if uses_gparam else None)
+        s.add("raw = [load(f) for f in FILES]",
+              "data = compute_all(raw)  # one dict of variables per file (two-step: fmean & co. need all files)")
+    else:
+        s.add("data = [compute(load(f)) for f in FILES]  # one dict of variables per file")
     if all(ds.label == ds.path.stem for ds in files):
         s.add("labels = [Path(f).stem for f in FILES]")
     else:  # some file names repeat in different subfolders
@@ -219,7 +346,7 @@ def export_script(
     x_by_col = {v.col: v for v in variables if v.role == "x"}
     first_x = next((v for v in variables if v.role == "x"), None)
     fvar = next((v for v in variables if v.role == "f"), None)
-    heat_vars = [v for v in ys if v.display == "heatmap"]
+    heat_vars = [v for v in ys if v.display in HEATMAPS]  # (projections are not exported)
     line_vars = [v for v in ys if v.display == "lines"]      # one line per file
     agg_vars = [v for v in ys if v.display in AGGREGATES]    # one line from all files
 
@@ -255,6 +382,33 @@ def export_script(
         else:
             s.add("colors = [f'C{i % 10}' for i in range(len(data))]  # one colour per file")
 
+    if any(v.split or v.only for v in ys) or (layout.is_active(getattr(opts, "layout", None))
+                                              and layout.repeats(opts.layout)):
+        lists = ["data", "labels", "colors", "color_values", *sorted(per_file_needed)]
+        s.blank(2)
+        s.add("# Plot setup -> Files: split into panels / only some files",
+              f"FILE_LISTS = {lists!r}  # what belongs to the files, in their order",
+              "", "",
+              "def keep_files(idx):",
+              f'{INDENT}"""Make data & co. hold only the files idx; returns what to restore with globals().update()."""',
+              f"{INDENT}g = globals()",
+              f"{INDENT}saved = {{n: g[n] for n in FILE_LISTS if n in g}}",
+              f"{INDENT}for n, value in saved.items():",
+              f"{INDENT*2}g[n] = [value[i] for i in idx] if isinstance(value, list) else np.asarray(value)[idx]",
+              f"{INDENT}return saved",
+              "", "",
+              "def true_files(name):",
+              f"{INDENT}return [i for i, v in enumerate(data) if np.size(v[name]) == 1 and bool(np.ravel(v[name])[0])]",
+              "", "",
+              "def split_files(name):",
+              f'{INDENT}"""[(panel title, file indices)] for the groups of files with the same value of `name`."""',
+              f"{INDENT}groups = {{}}",
+              f"{INDENT}for i, v in enumerate(data):",
+              f"{INDENT*2}value = np.asarray(v[name])",
+              f"{INDENT*2}groups.setdefault(value.item() if value.size == 1 else value.tobytes(), []).append(i)",
+              f"{INDENT}keys = sorted(groups, key=lambda k: (0, float(k), '') if isinstance(k, (int, float)) else (1, 0.0, str(k)))",
+              f"{INDENT}return [(f'{{name}} = {{k:g}}' if isinstance(k, float) else f'{{name}} = {{k}}', groups[k]) for k in keys]")
+
     helpers_needed = []  # the viewer's own functions, copied verbatim
     if heat_vars:
         helpers_needed += [heatmap_core.edges, heatmap_core._same_grid, heatmap_core.resample,
@@ -269,6 +423,17 @@ def export_script(
     for fn in dict.fromkeys(helpers_needed):
         s.blank(2)
         s.add(*inspect.getsource(fn).rstrip().split("\n"))
+    if heat_vars:
+        s.blank(2)
+        s.add("def colorbar_beside(mesh, ax, label):",
+              f'{INDENT}"""A colour bar right of ax (in a nested layout: in a slot of its own)."""',
+              f"{INDENT}from matplotlib.gridspec import GridSpecFromSubplotSpec",
+              f"{INDENT}spec = ax.get_subplotspec()",
+              f"{INDENT}if spec is not None and isinstance(spec.get_gridspec(), GridSpecFromSubplotSpec):",
+              f"{INDENT*2}sub = spec.subgridspec(1, 2, width_ratios=[20, 1], wspace=0.02)",
+              f"{INDENT*2}ax.set_subplotspec(sub[0, 0])",
+              f"{INDENT*2}return fig.colorbar(mesh, cax=fig.add_subplot(sub[0, 1]), label=label)",
+              f"{INDENT}return fig.colorbar(mesh, ax=ax, label=label)")
 
     # -------- figure
     rows_ = sorted({v.row for v in ys})
@@ -277,7 +442,8 @@ def export_script(
     s.blank(2)
     s.add("# " + "-" * 70 + " figure")
     s.add(f"fig = plt.figure(figsize=({figsize[0]:.1f}, {figsize[1]:.1f}), layout=\"constrained\")")
-    s.add(f"gs = fig.add_gridspec({len(rows_)}, {len(cols_)})")
+    if not layout.is_active(getattr(opts, "layout", None)):
+        s.add(f"gs = fig.add_gridspec({len(rows_)}, {len(cols_)})")
     style_kw = dict(STYLES[opts.style])
     col_first: dict[int, str] = {}
     col_last: dict[int, str] = {}
@@ -287,7 +453,7 @@ def export_script(
     if opts.share_x_all or opts.share_y_all:
         s.add("# all subplots share " + " and ".join(
             a for a, on in (("x", opts.share_x_all), ("y", opts.share_y_all)) if on))
-    for r, c in cells:
+    for r, c in (cells if not layout.is_active(getattr(opts, "layout", None)) else []):
         ax = f"ax_r{r}c{c}"
         share = ""
         if first_ax is not None:
@@ -297,33 +463,45 @@ def export_script(
                 share += f", sharex={col_first[c]}"
             if opts.share_y_all:
                 share += f", sharey={first_ax}"
-        s.add(f"{ax} = fig.add_subplot(gs[{rows_.index(r)}, {cols_.index(c)}]{share})")
+        split = _split_of([v for v in ys if (v.row, v.col) == (r, c)])
+        if split:
+            _emit_split_axes(s, ax, f"gs[{rows_.index(r)}, {cols_.index(c)}]", share, split, opts)
+        else:
+            s.add(f"{ax} = fig.add_subplot(gs[{rows_.index(r)}, {cols_.index(c)}]{share})")
         if opts.share_y_all and first_ax is not None and cols_.index(c) > 0:
             s.add(f"{ax}.tick_params(labelleft=False)")
         first_ax = first_ax or ax
         col_first.setdefault(c, ax)
         col_last[c] = ax
 
-    for r, c in cells:
-        ax = f"ax_r{r}c{c}"
-        members = [v for v in ys if (v.row, v.col) == (r, c)]
-        heat = [v for v in members if v.display == "heatmap"]
-        lines = [v for v in members if v.display != "heatmap"]
-        xvar = x_by_col.get(c, first_x)
+    def emit_cell(ax, members, xvar, title, logy):
+        heat = [v for v in members if v.display in HEATMAPS]
+        lines = [v for v in members if v.display not in HEATMAPS]
         xs_sample = None
         if xvar is not None:
             xv = _sample(xvar.name, results)
             xs_sample = np.asarray(xv).squeeze() if xv is not None else None
         s.blank()
-        s.add(f"# --- row {r}, column {c}: " + ", ".join(v.name for v in members))
+        s.add(f"# --- {title}: " + ", ".join(v.name for v in members))
+
+        def only_start(var):
+            if var.only:
+                s.add(f"saved_only = keep_files(true_files({var.only!r}))  # only files where {var.only} is true")
+
+        def only_end(var):
+            if var.only:
+                s.add("globals().update(saved_only)")
 
         if heat:
+            only_start(heat[0])
             _emit_heatmap(s, ax, heat[0], xvar, xs_sample, results, fvar, opts, nfiles, per_file_needed)
+            only_end(heat[0])
             if len(heat) > 1:
                 s.add(f"# (also set as heatmap here in the viewer: {', '.join(v.name for v in heat[1:])})")
 
         n_handles = 0
         for vi, var in enumerate(lines):
+            only_start(var)
             if var.display in AGGREGATES:
                 n_handles += _emit_aggregate(s, ax, var, vi, xvar, results, fvar, opts, style_kw,
                                              per_file_needed)
@@ -332,6 +510,7 @@ def export_script(
             else:
                 n_handles += _emit_lines(s, ax, var, vi, len(lines), xvar, xs_sample,
                                          _sample(var.name, results), opts, style_kw, nfiles)
+            only_end(var)
         if any(v.display == "lines" for v in lines):
             line_axes.append(ax)
         if lines:
@@ -342,21 +521,63 @@ def export_script(
         has_aggregate = any(v.display in AGGREGATES for v in lines)
         if opts.legend and (1 < n_handles or has_aggregate) and 0 < n_handles <= MAX_LEGEND_ENTRIES:
             s.add(f'{ax}.legend(fontsize="small")')
-        if opts.logy and lines and not heat:
+        if logy and lines and not heat:
             s.add(f'{ax}.set_yscale("log")')
+        return heat, lines
+
+    if layout.is_active(getattr(opts, "layout", None)):
+        layout_cbar = use_cmap_lines or by_value  # a column of its own at the right
+        copied = _emit_layout(s, opts, variables, ys, emit_cell, colorbar=layout_cbar)
+        names_ = layout.names(opts.layout)
+        split_axes = {f"ax_{n}" for n in names_ if _split_of(
+            [v for v in ys if (v.cell if v.cell in names_ else names_[0]) == n])} | set(copied)
+        for lst in (line_axes, value_axes):
+            lst[:] = [f"*axes_{a}" if a in split_axes else a for a in lst]
+    else:
+        for r, c in cells:
+            members = [v for v in ys if (v.row, v.col) == (r, c)]
+            args = (f"ax_r{r}c{c}", members, x_by_col.get(c, first_x), f"row {r}, column {c}", opts.logy)
+            if _split_of(members):
+                _emit_split_loop(s, args[0], lambda a=args: emit_cell(*a))
+                for lst in (line_axes, value_axes):
+                    lst[:] = [f"*axes_{a}" if a == args[0] else a for a in lst]
+            else:
+                emit_cell(*args)
 
     s.blank()
-    for c in cols_:
+    for c in (cols_ if not layout.is_active(getattr(opts, "layout", None)) else []):
         first, last = col_first[c], col_last[c]
-        col_axes = [f"ax_r{r}c{cc}" for r, cc in cells if cc == c]
+        col_cells = [(r, cc) for r, cc in cells if cc == c]
+        col_axes = [f"ax_r{r}c{cc}" for r, cc in col_cells]
+        split_axes = {f"ax_r{r}c{cc}" for r, cc in col_cells if _split_of([v for v in ys if (v.row, v.col) == (r, cc)])}
         for a in col_axes[:-1]:
-            s.add(f"{a}.tick_params(labelbottom=False)")
+            if a in split_axes:
+                s.add(f"for a in axes_{a}:", f"{INDENT}a.tick_params(labelbottom=False)")
+            else:
+                s.add(f"{a}.tick_params(labelbottom=False)")
         xvar = x_by_col.get(c, first_x)
-        s.add(f"{last}.set_xlabel({(xvar.name if xvar else 'index')!r})")
+        xlabel = repr(xvar.name if xvar else 'index')
+        if last in split_axes:  # the bottom row of panels
+            s.add(f"for k, a in enumerate(axes_{last}):",
+                  f"{INDENT}if k + ncols_{last} < len(axes_{last}):",
+                  f"{INDENT*2}a.tick_params(labelbottom=False)",
+                  f"{INDENT}else:",
+                  f"{INDENT*2}a.set_xlabel({xlabel})")
+        else:
+            s.add(f"{last}.set_xlabel({xlabel})")
         if opts.logx:
             s.add(f'{first}.set_xscale("log")')
     by_f = fvar is not None and fvar.name in per_file_needed
-    if use_cmap_lines and line_axes:
+    if layout.is_active(getattr(opts, "layout", None)) and (use_cmap_lines or by_value):
+        # free layout: the colour bar in its own column (nested axes confuse fig.colorbar(ax=[...]))
+        line_axes = ["cax=fig.add_subplot(slots[None])"] if line_axes else []
+        value_axes = ["cax=fig.add_subplot(slots[None])"] if value_axes and not line_axes else []
+    if line_axes and line_axes[0].startswith("cax="):
+        label = fvar.name if by_f else "file #"
+        s.add(f"fig.colorbar(ScalarMappable(norm=line_norm, cmap=cmap), {line_axes[0]}, label={label!r})")
+    elif value_axes and value_axes[0].startswith("cax="):
+        s.add(f"fig.colorbar(ScalarMappable(norm=value_norm, cmap=cmap), {value_axes[0]}, label={fvar.name!r})")
+    elif use_cmap_lines and line_axes:
         label = fvar.name if by_f else "file #"
         axes = line_axes + [a for a in value_axes if a not in line_axes] if by_f else line_axes
         s.add(f"fig.colorbar(ScalarMappable(norm=line_norm, cmap=cmap), ax=[{', '.join(axes)}], "
@@ -367,6 +588,167 @@ def export_script(
     s.blank()
     s.add("# fig.savefig(\"figure.pdf\")", "plt.show()")
     return s.text()
+
+
+def _emit_layout(s, opts, variables, ys, emit_cell, colorbar: bool = False) -> list:
+    """A free layout (layout.py): the grid as data, axes per subplot, settings per subplot.
+    Blocks repeated per group of files: a loop over the groups. Returns the names of
+    axes that exist once per copy (lists axes_<name>)."""
+    from matplotlib.figure import Figure as _Figure
+    spec = opts.layout
+    names = layout.names(spec)
+    props = spec.get("subplots", {}) or {}
+    reps = layout.repeats(spec)
+    clean = {"grid": spec.get("grid", ""), "heights": spec.get("heights", ""), "widths": spec.get("widths", "")}
+    s.add("import re", "", "", "class LayoutError(ValueError):", f"{INDENT}pass", "")
+    s.add(f"NAME = re.compile({layout.NAME.pattern!r})")
+    fns = [layout._rows, layout.parse, layout._boxes, layout._ratios, layout.names]
+    fns += [layout.arrangement, layout.instances] if (reps or colorbar) else [layout.slots]
+    for fn in fns:
+        s.blank(2)
+        s.add(*inspect.getsource(fn).rstrip().split("\n"))
+    s.blank(2)
+    s.add("LAYOUT = {")
+    for k, v in clean.items():
+        s.add(f"{k!r}: {v!r},", indent=1)
+    s.add("}")
+    default = names[0]
+    block_of = {}  # leaf -> repeated block
+    cb = ", colorbar=True" if colorbar else ""
+    if reps:
+        probe = layout.instances(_Figure(), spec, {b: (1, r["arrange"], r["ncols"]) for b, r in reps.items()})
+        block_of = {n: lst[0][1][0] for n, lst in probe.items() if lst and lst[0][1] is not None}
+        for b, r in reps.items():
+            s.add(f"groups_{b} = split_files({r['by']!r})  # {b} is drawn once per group of files with the same {r['by']}")
+        counts = ", ".join(f"{b!r}: (len(groups_{b}), {r['arrange']!r}, {r['ncols']})" for b, r in reps.items())
+        s.add(f"slots = instances(fig, LAYOUT, {{{counts}}}{cb})  # name -> [(slot, (block, copy) or None, top row)]")
+        slot_of = lambda n: f"slots[{n!r}][0][0]"  # noqa: E731
+    elif colorbar:
+        s.add("slots = instances(fig, LAYOUT, {}, colorbar=True)  # name -> [(slot, None, top row)]")
+        slot_of = lambda n: f"slots[{n!r}][0][0]"  # noqa: E731
+    else:
+        s.add("slots = slots(fig, LAYOUT)")
+        slot_of = lambda n: f"slots[{n!r}]"  # noqa: E731
+    plain = [n for n in names if n not in block_of]
+    for name in plain:
+        split = _split_of([v for v in ys if (v.cell if v.cell in names else default) == name])
+        if split:
+            _emit_split_axes(s, f"ax_{name}", slot_of(name), "", split, opts)
+        else:
+            s.add(f"ax_{name} = fig.add_subplot({slot_of(name)})")
+    for key in ("sharex", "sharey"):
+        groups: dict[str, list] = {}
+        for name in plain:
+            g = str(props.get(name, {}).get(key, "") or "").strip()
+            if g:
+                groups.setdefault(g, []).append(name)
+        if (opts.share_x_all and key == "sharex") or (opts.share_y_all and key == "sharey"):
+            groups = {"all": plain}
+        for members in groups.values():
+            for n in members[1:]:
+                s.add(f"ax_{n}.{key}(ax_{members[0]})")
+    xvars = [v for v in variables if v.role == "x"]
+
+    def cells_of(v):
+        return [c.strip() for c in str(getattr(v, "cell", "") or "").split(",") if c.strip()]
+
+    def cell(name, in_copy):
+        p = props.get(name, {}) or {}
+        members = [v for v in ys if (v.cell if v.cell in names else default) == name]
+        left = [v for v in members if v.axis != "right"]
+        right = [v for v in members if v.axis == "right" and v.display not in HEATMAPS]
+        xvar = next((v for v in xvars if name in cells_of(v)), None) or next(
+            (v for v in xvars if not any(c in names for c in cells_of(v))), None) or (xvars[0] if xvars else None)
+        ax = f"ax_{name}"
+        split = _split_of(members)
+        if in_copy:
+            if split:
+                s.add(f"# ({', '.join(v.name for v in members if v.split)}: split by {split} in the viewer - "
+                      "not repeated inside a repeated block here)")
+            _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, False)
+        elif split:
+            _emit_split_loop(s, ax, lambda a=(ax, p, left, right, xvar, name, True): _emit_layout_cell(s, opts, emit_cell, *a))
+        else:
+            _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, False)
+
+    for name in plain:
+        cell(name, False)
+    copied = []
+    for b, r in reps.items():
+        leaves = [n for n in names if block_of.get(n) == b]
+        s.blank()
+        s.add(*[f"axes_ax_{n} = []" for n in leaves])
+        s.add(f"for k, (title, idx) in enumerate(groups_{b}):  # one copy of {b} per group, with only its files")
+        s.base += 1
+        for n in leaves:
+            s.add(f"ax_{n} = fig.add_subplot(slots[{n!r}][k][0])", f"axes_ax_{n}.append(ax_{n})")
+        s.add("saved_split = keep_files(idx)")
+        for n in leaves:
+            cell(n, True)
+            own = (props.get(n, {}) or {}).get("title")
+            s.add(f"if slots[{n!r}][k][2]:  # top row of the copy: the group in the title",
+                  f'{INDENT}ax_{n}.set_title(title' + (f' + {": " + own!r}' if own else "") + ', fontsize="small")')
+        s.add("globals().update(saved_split)")
+        s.base -= 1
+        copied += [f"ax_{n}" for n in leaves]
+    return copied
+
+
+def _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, split) -> None:
+    emit_cell(ax, left, xvar, f"subplot {name}", opts.logy or bool(p.get("logy")))
+    if right:
+        s.add(f"{ax}_right = {ax}.twinx()  # second y axis")
+        emit_cell(f"{ax}_right", right, xvar, f"subplot {name}, right y axis", bool(p.get("logy_right")))
+        if p.get("ylabel_right"):
+            s.add(f"{ax}_right.set_ylabel({p['ylabel_right']!r})")
+        lo, hi = layout.number(p.get("ymin_right")), layout.number(p.get("ymax_right"))
+        if lo is not None or hi is not None:
+            s.add(f"{ax}_right.set_ylim({lo!r}, {hi!r})")
+    s.add(f"{ax}.set_xlabel({(p.get('xlabel') or (xvar.name if xvar else 'index'))!r})")
+    if p.get("ylabel"):
+        s.add(f"{ax}.set_ylabel({p['ylabel']!r})")
+    if p.get("title") and not split:
+        s.add(f"{ax}.set_title({p['title']!r})")
+    elif p.get("title"):
+        s.add(f"title = {p['title'] + ': '!r} + title")
+    if opts.logx or p.get("logx"):
+        s.add(f'{ax}.set_xscale("log")')
+    for axis in ("x", "y"):
+        lo, hi = layout.number(p.get(f"{axis}min")), layout.number(p.get(f"{axis}max"))
+        if lo is not None or hi is not None:
+            s.add(f"{ax}.set_{axis}lim({lo!r}, {hi!r})")
+    if p.get("equal"):
+        s.add(f'{ax}.set_aspect("equal", adjustable="datalim")')
+
+
+def _split_of(members) -> str:
+    """The variable a subplot is split by (Plot setup -> Files), or ""."""
+    return next((v.split for v in members if getattr(v, "split", "")), "")
+
+
+def _emit_split_axes(s, ax, slot, share, split, opts) -> None:
+    """Axes for a subplot split into one panel per group of files: axes_<ax>, panels_<ax>."""
+    shy = f", sharey=axes_{ax}[0]" if opts.split_share_y else ""
+    s.add(f"panels_{ax} = split_files({split!r})  # one panel per group of files with the same {split}",
+          f"ncols_{ax} = int(np.ceil(np.sqrt(len(panels_{ax}))))",
+          f"sub_{ax} = {slot}.subgridspec(int(np.ceil(len(panels_{ax}) / ncols_{ax})), ncols_{ax})",
+          f"axes_{ax} = [fig.add_subplot(sub_{ax}[0, 0]{share})]",
+          f"for k in range(1, len(panels_{ax})):",
+          f"{INDENT}axes_{ax}.append(fig.add_subplot(sub_{ax}[k // ncols_{ax}, k % ncols_{ax}], "
+          f"sharex=axes_{ax}[0]{shy}))",
+          f"{ax} = axes_{ax}[0]")
+
+
+def _emit_split_loop(s, ax, body) -> None:
+    """Emit body() once per panel, with data & co. holding that panel's files."""
+    s.blank()
+    s.add(f"for k, (title, idx) in enumerate(panels_{ax}):  # every panel: only its group's files")
+    s.base += 1
+    s.add(f"{ax} = axes_{ax}[k]", "saved_split = keep_files(idx)")
+    body()
+    s.add(f'{ax}.set_title(title, fontsize="small")', "globals().update(saved_split)")
+    s.base -= 1
+    s.add(f"{ax} = axes_{ax}[0]")
 
 
 def _emit_aggregate(s, ax, var, vi, xvar, results, fvar, opts, style_kw, per_file) -> int:
@@ -577,7 +959,7 @@ def _emit_heatmap(s, ax, var, xvar, x_sample, results, fvar, opts, nfiles, per_f
     log = opts.logy and value_axis
     dup = f", duplicates={HEAT_DUPLICATE_MODES.get(opts.heat_duplicates, 'split')!r}" if value_axis else ""
     s.add(f"mesh = heatmap({ax}, xs, rows, y, equal_height={equal}, log={log}{dup}, cmap=cmap, norm=norm)")
-    s.add(f"fig.colorbar(mesh, ax={ax}, label={var.name!r})")
+    s.add(f"colorbar_beside(mesh, {ax}, {var.name!r})")
     s.add(f"{ax}.set_ylabel({ylabel!r})")
     if names and nfiles <= 30:
         s.add(f'{ax}.set_yticks(y, labels, fontsize="x-small")')

@@ -71,4 +71,9 @@ def main(argv=None) -> int:
     if files:
         win.open_files(files)
 
-    return app.exec()
+    code = app.exec()
+    from . import rasterize
+    rasterize.shutdown()  # helper processes for drawing very many lines
+    from . import procpool
+    procpool.shutdown()  # helper processes for computing
+    return code

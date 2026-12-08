@@ -39,6 +39,55 @@ Edit the file to change it; the next start rebuilds `.venv`.
 
 Press **F1** in the viewer for the built-in user guide.
 
+## Expressions: over all files, your own functions, packages
+
+- **Over all files**: `fmean(y)`, `fmean(y, x)` (common x grid, each file sees
+  the result at its own x), `fmean(y, by=T)` (within groups of files with the
+  same value), `fstd`, `fmedian`, `fminimum`, `fmaximum`, `fsum`, `fcount`, and
+  `fstack(y)` (the files x points array itself) can be used in any expression,
+  e.g. `y - fmean(y)`. Results that are the same for all files stay shared when
+  chained (`r - 5`) and are drawn once; groups are drawn once per group.
+- **Drawing**: long lines are drawn as their per-pixel outline (re-made on
+  zoom), many files' lines as one object, thousands of lines by helper
+  processes on all cores (`rasterize.py`); the figure is built in the
+  background with Cancel. Heatmaps on one x grid are drawn as images.
+  *Heatmap + projections* adds the mean along x above and per row to the right.
+- **Free layouts** (Figure -> Layout...): the subplots as a text grid
+  (`A A B / C C B`, spans, nested `C = c1 c2`), row heights / column widths,
+  per subplot title, labels, ranges, log scales, equal aspect, a second y axis
+  and sharing groups. Variables then get a *Subplot* and a *Y axis* instead of
+  Row/Col. Stored with the figure options, saved figures and exports.
+- **Grouped results**: after `fmean(..., by=...)` later expressions are computed
+  once per group (e.g. a fit per group), not per file.
+- **Working with groups**: `fstack(y, by=T)` (a group's files stacked),
+  `where=` on every f-function (only some files count), `fgroup(T)` (group
+  number 0, 1, ...), `fvalues(T)` (sorted distinct values) and
+  `gparam("p0", T, default=...)` - a value per group edited in
+  Tools -> Group parameters (Ctrl+G), e.g. fit start values. In the plot setup
+  the *Files* column splits a Y's subplot into one panel per group or draws it
+  only for files where a variable is true.
+- **Blocks repeated per group** (Layout... -> Repeat per group): a split subplot
+  (`G = psd fit / resid resid`) is drawn once for every group of files with the
+  same value of a variable, side by side, below each other or in a grid; each
+  copy shows only its group's files ("subsubplots").
+- **Your own functions**: Tools -> User functions edits
+  `%APPDATA%\npyviewer\user_functions.py`; its functions, imports (e.g.
+  `import scipy.signal as sig`) and constants can be used in every expression.
+  `@elementwise` / `@rowwise` (from `npyviewer.user`) let them run for all files
+  at once. Exported scripts include it.
+- **Packages**: Tools -> Install Python packages installs e.g. scipy into the
+  viewer's `.venv` with uv; remembered in `%APPDATA%\npyviewer\packages.txt`
+  and reinstalled by the launcher when `.venv` is rebuilt (`uv sync --inexact`
+  keeps them).
+- **Helper processes** (Settings -> Per-file Python work, default cores - 1):
+  per-file Python work (fits, loops, plain user functions, once-per-group
+  expressions) and loading of many files run in separate processes
+  (`procpool.py`, `procload.py`). Data is shared, not copied: stacks and
+  results live in shared memory (`shm.py`), helpers read and write them in place.
+- **Where the time goes**: hover over the status bar after a computation - it
+  lists the parallel CPU time, the single-threaded bookkeeping and how each
+  variable was computed (all files at once, along rows, over files, per file).
+
 ## Updates on several computers
 
 The program lives in a GitHub repository (named in `launcher/update.json`).
@@ -79,6 +128,18 @@ src/npyviewer/
   datapath.py         addressing items in the file by key path
   plotspec.py         plot variables, evaluation, save/restore
   evaluation.py       cached, parallel, batched computation of the variables
+  stacks.py           which values are rows of one stacked array (for batching)
+  shm.py              arrays in shared memory (stacks, results) for the helper processes
+  procpool.py         helper processes: per-file Python work without the GIL
+  procload.py         loading many files in the helper processes, straight into shared stacks
+  fileagg.py          fmean & co.: functions over all files
+  drawing.py          fast drawing: line outlines, collections, LinesLayer
+  rasterize.py        drawing very many lines in helper processes
+  layout.py           free subplot layouts (text grid)
+  widgets/layout_dialog.py  Figure -> Layout... editor
+  widgets/group_params.py   Tools -> Group parameters (gparam values per group)
+  userscript.py, user.py   your user_functions.py and its decorators
+  widgets/user_dialogs.py  Tools menu: user functions editor, package installer
   figures.py          saved figures (named snapshots, export/import)
   datasets.py         open files, folder listing
   help/               the user guide (topics in __init__.py, screenshots in images/)
@@ -233,17 +294,16 @@ is specific to one dataset.
 - **Pickle encoding**: use `latin1` for files pickled with Python 2.
 - **Max items per tree node** and **float precision**.
 - **Parallel computing**: threads computing the plot variables (default: all
-  cores). Computed values are cached per file. Changing roles, layout, styles
-  or options recomputes nothing, and editing an expression recomputes only it
-  and what uses it. Averages over files are also computed in the background,
-  split over the threads, and cached. Long computations show a progress bar
-  and Cancel in the status bar, and afterwards how many threads were busy on
-  average. With many small files, same-shaped arrays are stacked at load
-  (one row per file) and element-wise expressions (arithmetic, ufuncs such as
-  sqrt/arctan2, where, clip, ...) and functions along the rows (fft, rfft,
-  diff, unwrap, sort, cumsum, mean/std/max of a row, y[::n], ...) are computed
-  once for all files on the stacked rows; other expressions run per file as
-  before.
+  cores). Every variable has one result for all loaded files (a stacked array
+  where possible); only the current setup is kept. Changing roles, layout,
+  styles, options or ticked files recomputes nothing; editing an expression
+  recomputes only it and what uses it; added files are computed alone and
+  appended. Element-wise expressions and functions along rows (fft, diff,
+  mean of a row, ...) run on the stacked arrays in cache-sized blocks over the
+  threads, everything else per file. Per expression: *Computation*
+  (automatic / per file / all files at once) and *Remember earlier results*.
+  Long computations show a progress bar and Cancel; hover over the status bar
+  for where the time went.
 - **Parallel file loading**: how many files are read at the same time
   (default 8). It's much faster for many small files on network or ssh-mounted
   folders; try 16–32 there.

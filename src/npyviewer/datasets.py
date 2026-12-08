@@ -1,5 +1,6 @@
 """Open files ("datasets") and helpers for finding them."""
 
+import itertools
 import os
 import re
 from dataclasses import dataclass, field
@@ -8,9 +9,11 @@ from typing import Any
 
 import numpy as np
 
-from .heatmap_core import register_rows
+from . import shm, stacks
+from .heatmap_core import register_rows, rows_view
 
 NUMPY_SUFFIXES = (".npy", ".npz")
+_UIDS = itertools.count(1)
 
 
 @dataclass(eq=False)
@@ -21,12 +24,16 @@ class Dataset:
     enabled: bool = True   # included in the figure
     pickled: bool = False  # loaded with allow_pickle=True
     label_override: str = ""  # set when the file name alone is ambiguous
-    cache: dict = field(default_factory=dict, repr=False)  # computed variables (evaluation.py)
-    cache_previous: set = field(default_factory=set, repr=False)
+    uid: int = field(default_factory=lambda: next(_UIDS), repr=False)  # unique for this run (ids get reused)
 
     @property
     def label(self) -> str:
-        return self.label_override or self.path.stem
+        if self.label_override:
+            return self.label_override
+        stem = self.__dict__.get("_stem")
+        if stem is None:  # Path.stem is slow, and labels are asked for 13 000 files at a time
+            stem = self.__dict__["_stem"] = self.path.stem
+        return stem
 
 
 def _natural(text: str):
@@ -85,7 +92,8 @@ def _numeric_leaves(obj, path=()):
                 yield from _numeric_leaves(v, path + (k,))
 
 
-def consolidate(datasets, min_files: int = 2, max_bytes: int = 16_000_000, cancelled=None) -> int:
+def consolidate(datasets, min_files: int = 2, max_bytes: int = 16_000_000, cancelled=None,
+                progress=None, workers: int = 8) -> int:
     """Store same-shaped arrays of many files together, one row per file.
 
     An array found under the same key path with the same shape and dtype in
@@ -94,9 +102,15 @@ def consolidate(datasets, min_files: int = 2, max_bytes: int = 16_000_000, cance
     freed). Computations over all files (stacked expressions, averages) can then
     use the rows without copying them together first.
 
+    The copying is split over `workers` threads (NumPy copies run outside
+    Python's lock). progress(done, total) is called now and then (from a worker
+    thread); cancelled() -> True stops early - what is done so far stays valid.
     Memory-mapped arrays (a subclass) and arrays above max_bytes are left alone.
     Returns the number of arrays that were stacked.
     """
+    import threading
+    from concurrent.futures.thread import ThreadPoolExecutor
+
     groups: dict[tuple, list] = {}
     for ds in datasets:
         data = ds.data
@@ -107,22 +121,57 @@ def consolidate(datasets, min_files: int = 2, max_bytes: int = 16_000_000, cance
         for path, parent, key, arr in _numeric_leaves(data):
             if arr.nbytes <= max_bytes:
                 groups.setdefault((path, arr.shape, arr.dtype.str), []).append((ds, parent, key, arr))
-    stacked = 0
-    for (_path, shape, dtype), members in groups.items():
-        if len(members) < min_files:
-            continue
-        if cancelled is not None and cancelled():
-            break
-        block = np.empty((len(members),) + shape, dtype=np.dtype(dtype))
-        rows = []
-        for row, (ds, parent, key, arr) in enumerate(members):
+    work = [(key, members) for key, members in groups.items() if len(members) >= min_files]
+    total = sum(len(m) for _, m in work)
+    done = [0]
+    lock = threading.Lock()
+
+    def copy(block, members, start, rows):
+        for row in range(start, start + len(rows)):
+            ds, parent, key, arr = members[row]
+            members[row] = (ds, None, None, None)  # our last reference to the original ...
             block[row] = arr
             view = block[row]
-            rows.append(view)
+            rows[row - start] = view
             if parent is None:
                 ds.data = view
             else:
                 parent[key] = view
-        register_rows(block, rows)
-        stacked += len(members)
+            del arr  # ... so it is freed right now, not all at once at the end (memory stays ~1x)
+        with lock:
+            done[0] += len(rows)
+            n = done[0]
+        if progress is not None:
+            progress(n, total)
+
+    stacked = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="npystack") as pool:
+        for (path, shape, dtype), members in work:
+            if cancelled is not None and cancelled():
+                break
+            arrays = [m[3] for m in members]
+            base = arrays[0].base
+            if isinstance(base, np.ndarray) and base.shape[0] == len(arrays) and rows_view(arrays) is not None:
+                # already one stack (loaded by the helper processes, procload.py): just remember it
+                register_rows(base, arrays)
+                stacks.register(("file", path), [m[0] for m in members], base)
+                stacked += len(members)
+                with lock:
+                    done[0] += len(members)
+                continue
+            del arrays, base
+            block = shm.empty((len(members),) + shape, np.dtype(dtype))  # shared: helper processes read it in place
+            rows = [None] * len(members)
+            step = max(64, -(-len(members) // (4 * max(1, workers))))
+            parts = []
+            for start in range(0, len(members), step):
+                part = [None] * min(step, len(members) - start)
+                parts.append((start, part))
+            for f in [pool.submit(copy, block, members, start, part) for start, part in parts]:
+                f.result()
+            for start, part in parts:
+                rows[start:start + len(part)] = part
+            register_rows(block, rows)
+            stacks.register(("file", path), [m[0] for m in members], block)
+            stacked += len(members)
     return stacked

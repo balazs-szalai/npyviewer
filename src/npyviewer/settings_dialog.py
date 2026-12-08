@@ -63,6 +63,17 @@ class SettingsDialog(QDialog):
             "How many threads compute the plot variables (files and independent expressions\n"
             "in parallel). 0 = one per CPU core.")
 
+        self.compute_processes = QSpinBox()
+        self.compute_processes.setRange(-1, 256)
+        self.compute_processes.setSpecialValueText(f"auto ({max(0, cores - 1)})")
+        self.compute_processes.setValue(settings.compute_processes)
+        self.compute_processes.setSuffix(" helper processes")
+        self.compute_processes.setToolTip(
+            "Separate Python processes for work that threads cannot share: expressions computed\n"
+            "file by file (fits, loops, user functions without @elementwise/@rowwise).\n"
+            "Data is not copied to them: the stacked file data and results are in shared memory.\n"
+            "auto = one per CPU core except one; 0 = threads only.")
+
         self.remember_plot = QCheckBox("Remember the plot setup between sessions")
         self.remember_plot.setToolTip("Open another file with the same structure and get the same figure.")
         self.remember_plot.setChecked(settings.remember_plot)
@@ -80,6 +91,7 @@ class SettingsDialog(QDialog):
         form.addRow("Float precision (digits):", self.precision)
         form.addRow("Parallel file loading:", self.load_threads)
         form.addRow("Parallel computing:", self.compute_threads)
+        form.addRow("Per-file Python work:", self.compute_processes)
         form.addRow(self.remember_plot)
         form.addRow(buttons)
 
@@ -95,4 +107,5 @@ class SettingsDialog(QDialog):
             remember_plot=self.remember_plot.isChecked(),
             load_threads=self.load_threads.value(),
             compute_threads=self.compute_threads.value(),
+            compute_processes=self.compute_processes.value(),
         )

@@ -50,12 +50,47 @@ _SAFE_BUILTINS = {
 }
 
 
+def _import(*args, **kwargs):
+    """NumPy methods (e.g. a.std()) import internally. Called from here, the import runs
+    with the normal builtins - PySide6 replaces __import__ with a hook that looks for its
+    original there and aborts the whole program if it is missing."""
+    return builtins.__import__(*args, **kwargs)
+
+
+_SAFE_BUILTINS["__import__"] = _import
+
+
+# Names from the user's own user_functions.py (userscript.py); set by set_user_namespace.
+USER_NAMES: dict[str, Any] = {}
+USER_VERSION = ""
+USER_SOURCE: str | None = None  # the code the names came from (helper processes run it too)
+
+
 def base_namespace() -> dict[str, Any]:
     ns: dict[str, Any] = {}
     ns.update({name: getattr(np, name) for name in dir(np) if not name.startswith("_")})
     ns.update(np=np, pi=np.pi, e=np.e, j=1j)
     ns.update(HELPERS)
+    ns.update(USER_NAMES)
+    from .fileagg import raise_error
+    ns["__fileagg_error"] = raise_error  # misuse of fmean & co. (fileagg.expand)
     return ns
+
+
+def set_user_namespace(names: dict[str, Any], version: str, source: str | None = None) -> None:
+    """Make the user's functions available in expressions (clears derived caches).
+    source: the code that defined them (else helper processes cannot use them)."""
+    global USER_NAMES, USER_VERSION, USER_SOURCE, _GLOBALS, _BASE_LOOKUP
+    USER_NAMES, USER_VERSION, USER_SOURCE = dict(names), version, source
+    _GLOBALS = None
+    _BASE_LOOKUP = None
+    for fn in (elementwise, rowwise, rowwise_code):
+        fn.cache_clear()
+    for hook in _USER_HOOKS:
+        hook()
+
+
+_USER_HOOKS: list = []  # called after set_user_namespace (e.g. evaluation's cached base)
 
 
 def rename_in_expression(expr: str, old: str, new: str) -> str:
@@ -163,6 +198,8 @@ def elementwise(expr: str) -> "Elementwise | None":
             return False
         if isinstance(obj, np.ufunc):
             ok = obj.nin == nargs
+        elif getattr(obj, "_npyviewer_kind", None) == "elementwise":
+            ok = True
         else:
             ok = nargs in _ELEMENTWISE_FUNCS.get(name, ()) and (owner == "np" or base.get(name) is not None)
         if ok:
@@ -238,7 +275,8 @@ def _row_normalize(a):
     return (a - low) / (np.nanmax(a, axis=-1, keepdims=True) - low)
 
 
-_ROW_EXTRAS = {"__rw_normalize": _row_normalize}
+_ROW_EXTRAS = {"__rw_normalize": _row_normalize,
+               "__rw_col": lambda a: np.asarray(a).reshape(-1, 1)}  # one number per row -> a column
 
 _REDUCTIONS = ("mean", "sum", "std", "var", "min", "max", "amin", "amax", "median", "prod", "ptp",
                "average", "any", "all", "argmax", "argmin", "nanmean", "nansum", "nanstd", "nanvar",
@@ -415,6 +453,28 @@ class _RowAnalyzer:
                 node.args[k], r = self.visit(arg)
                 ranks.append(r)
             return node, self._join(*ranks)
+        user_kind = getattr(obj, "_npyviewer_kind", None)
+        if user_kind == "elementwise":  # the user's @elementwise function
+            ranks = []
+            for k, arg in enumerate(node.args):
+                node.args[k], r = self.visit(arg)
+                ranks.append(r)
+            for kw in node.keywords:
+                self._constant_arg(kw.value)
+            return node, self._join(*ranks)
+        if user_kind in ("rows", "reduce"):  # the user's @rowwise function
+            if nargs < 1:
+                raise _NotRowwise("arguments")
+            node.args[0], a = self.visit(node.args[0])
+            if a != 1:
+                raise _NotRowwise("row function of a number")
+            for k in range(1, nargs):
+                node.args[k] = self._constant_arg(node.args[k])
+            for kw in node.keywords:
+                self._constant_arg(kw.value)
+            if user_kind == "reduce":
+                return ast.Call(func=ast.Name("__rw_col", ast.Load()), args=[node], keywords=[]), 0
+            return node, 1
         if obj is normalize and nargs == 1 and not node.keywords:
             node.args[0], a = self.visit(node.args[0])
             node.func = ast.Name("__rw_normalize", ast.Load())

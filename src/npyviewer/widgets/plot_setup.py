@@ -7,7 +7,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QAbstractItemView, QComboBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
     QSpinBox, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -33,8 +33,15 @@ STYLE_TIP = (
     "  Heatmap: file names / file #\n"
     "Candidates are variables with role File value or —."
 )
-COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_RES = range(7)
-HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Result"]
+COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES = range(8)
+HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Files", "Result"]
+FILES_TIP = (
+    "Which files a Y is drawn for, and how:\n"
+    "Split by <variable>: the subplot becomes one panel per group of files with the\n"
+    "  same value of that variable (e.g. a frequency), titled with the value\n"
+    "Only where <variable>: drawn only for files where that variable is true\n"
+    "  (make one with an expression, e.g. sel = freq1_Hz == 145000)"
+)
 ERROR_BRUSH = QBrush(QColor(200, 40, 40))
 ROLE_TIP = (
     "X: x axis of a column (a column without its own X uses the first X)\n"
@@ -68,6 +75,7 @@ class PlotSetup(QWidget):
         self.selection: tuple | None = None
         self.active_col = 1
         self.root_provider: Callable[[], Any] = lambda: None
+        self.layout_provider: Callable[[], Any] | None = None  # the figure's free layout (or None)
         # value (or Exception) of a new expression after the given variables; the
         # main window replaces this with the cached, parallel evaluator
         self.expression_tester: Callable[[list, str], Any] = lambda upto, expr: evaluate_all(
@@ -82,7 +90,8 @@ class PlotSetup(QWidget):
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(COL_DEF, QHeaderView.Stretch)
-        for c in (COL_NAME, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_RES):
+        self.table.horizontalHeaderItem(COL_FILES).setToolTip(FILES_TIP)
+        for c in (COL_NAME, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellDoubleClicked.connect(self._on_double_click)
@@ -232,15 +241,22 @@ class PlotSetup(QWidget):
             tester=tester,
             is_valid_name=lambda n: self._is_free_name(n, ignore=var),
             parent=self,
+            compute=var.compute if var else "auto",
+            remember=var.remember if var else False,
         )
         if not dlg.exec():
             return
         name, expr = dlg.values()
+        compute, remember = dlg.options()
         if var is None:
-            self.add_variable(expr=expr, role="y", name=name)
+            new = self.add_variable(expr=expr, role="y", name=name)
+            if (compute, remember) != ("auto", False):
+                new.compute, new.remember = compute, remember
+                self.changed.emit()
         else:
             self._rename(var, name)
             var.expr = expr
+            var.compute, var.remember = compute, remember
             self._rebuild()
             self.changed.emit()
 
@@ -254,6 +270,10 @@ class PlotSetup(QWidget):
                 v.expr = rename_in_expression(v.expr, old, new)
             if v.heat_y == old:
                 v.heat_y = new
+            if v.split == old:
+                v.split = new
+            if v.only == old:
+                v.only = new
 
     def remove_current(self) -> None:
         row = self.table.currentRow()
@@ -329,6 +349,9 @@ class PlotSetup(QWidget):
                 if (w := self.table.cellWidget(r, c)) is not None:
                     w.hide()
         self.table.setRowCount(len(self.vars))
+        layout_names = self._layout_names()
+        self.table.setHorizontalHeaderLabels(
+            [*HEADERS[:COL_ROW], "Subplot", "Y axis", *HEADERS[COL_COL + 1:]] if layout_names else HEADERS)
         for row, var in enumerate(self.vars):
             name_item = QTableWidgetItem(var.name)
             name_item.setToolTip("Double-click to rename")
@@ -348,20 +371,44 @@ class PlotSetup(QWidget):
             role.currentIndexChanged.connect(lambda i, v=var: self._on_role(v, ROLE_KEYS[i]))
             self.table.setCellWidget(row, COL_ROLE, role)
 
-            for col, attr, enabled in ((COL_ROW, "row", var.role == "y"),
-                                       (COL_COL, "col", var.role in ("x", "y"))):
-                spin = QSpinBox()
-                spin.setRange(1, 20)
-                spin.setValue(getattr(var, attr))
-                spin.setEnabled(enabled)
-                spin.valueChanged.connect(lambda n, v=var, a=attr: self._on_position(v, a, n))
-                self.table.setCellWidget(row, col, spin)
+            if layout_names:  # free layout: subplot by name, and which y axis
+                cell = QComboBox()
+                options = ([("(all subplots)", "")] if var.role == "x" else []) + [(n, n) for n in layout_names]
+                if var.role == "x" and "," in var.cell:  # one X for several subplots (from Row/Col)
+                    options.append((var.cell.replace(",", ", "), var.cell))
+                for label, _ in options:
+                    cell.addItem(label)
+                keys_ = [k for _, k in options]
+                current_cell = var.cell if (var.cell in layout_names or "," in var.cell) else (
+                    "" if var.role == "x" else layout_names[0])
+                cell.setCurrentIndex(keys_.index(current_cell) if current_cell in keys_ else 0)
+                cell.setEnabled(var.role in ("x", "y"))
+                cell.setToolTip("The subplot (Figure → Layout…). For an X: the subplot it is the x of "
+                                "(all: every subplot without its own X).")
+                cell.currentIndexChanged.connect(lambda i, v=var, k=keys_: self._on_cell(v, k[i]))
+                self.table.setCellWidget(row, COL_ROW, cell)
+                side = QComboBox()
+                side.addItems(["left", "right"])
+                side.setCurrentIndex(1 if var.axis == "right" else 0)
+                side.setEnabled(var.role == "y")
+                side.setToolTip("Y axis: left, or a second axis on the right with its own scale")
+                side.currentIndexChanged.connect(lambda i, v=var: self._on_axis(v, "right" if i else "left"))
+                self.table.setCellWidget(row, COL_COL, side)
+            else:
+                for col, attr, enabled in ((COL_ROW, "row", var.role == "y"),
+                                           (COL_COL, "col", var.role in ("x", "y"))):
+                    spin = QSpinBox()
+                    spin.setRange(1, 20)
+                    spin.setValue(getattr(var, attr))
+                    spin.setEnabled(enabled)
+                    spin.valueChanged.connect(lambda n, v=var, a=attr: self._on_position(v, a, n))
+                    self.table.setCellWidget(row, col, spin)
 
             style = QComboBox()
             choices = self._style_choices(var)
             for label, _ in choices:
                 style.addItem(label)
-            current = (var.display, var.heat_y if var.display == "heatmap" else "")
+            current = (var.display, var.heat_y if var.display in ("heatmap", "heatmap_proj") else "")
             keys = [k for _, k in choices]
             style.setCurrentIndex(keys.index(current) if current in keys else 0)
             style.setEnabled(var.role == "y")
@@ -371,13 +418,71 @@ class PlotSetup(QWidget):
             style.setToolTip(STYLE_TIP)
             style.currentIndexChanged.connect(lambda i, v=var, k=keys: self._on_display(v, *k[i]))
             self.table.setCellWidget(row, COL_STYLE, style)
+
+            files = QToolButton()
+            files.setText(self._files_text(var))
+            files.setToolTip(FILES_TIP)
+            files.setPopupMode(QToolButton.InstantPopup)
+            files.setEnabled(var.role == "y")
+            menu = QMenu(files)
+            menu.aboutToShow.connect(lambda m=menu, v=var: self._fill_files_menu(m, v))
+            files.setMenu(menu)
+            self.table.setCellWidget(row, COL_FILES, files)
         self.table.blockSignals(False)
         self.hint.setVisible(not self.vars)
         self.message.clear()
 
+    @staticmethod
+    def _files_text(var: Variable) -> str:
+        parts = ([f"split: {var.split}"] if var.split else []) + ([f"only: {var.only}"] if var.only else [])
+        return " \u00b7 ".join(parts) or "all"
+
+    def _fill_files_menu(self, menu: QMenu, var: Variable) -> None:
+        menu.clear()
+        others = [v.name for v in self.vars if v is not var]
+        for title, attr, none_label in (("Split into panels by", "split", "No split"),
+                                        ("Only files where … is true", "only", "All files")):
+            menu.addSection(title)
+            current = getattr(var, attr)
+            for label, value in [(none_label, "")] + [(n, n) for n in others]:
+                a = menu.addAction(label)
+                a.setCheckable(True)
+                a.setChecked(current == value)
+                a.triggered.connect(lambda _=False, v=var, at=attr, val=value: self._on_files(v, at, val))
+            if current and current not in others:
+                a = menu.addAction(f"{current} (missing)")
+                a.setCheckable(True)
+                a.setChecked(True)
+        menu.addSeparator()
+        menu.addAction("Help…").triggered.connect(lambda: self.helpRequested.emit("groups"))
+
+    def _on_files(self, var: Variable, attr: str, value: str) -> None:
+        setattr(var, attr, value)
+        QTimer.singleShot(0, self._rebuild)
+        self.changed.emit()
+
     def _on_role(self, var: Variable, role: str) -> None:
         self._assign_role(var, role)
         QTimer.singleShot(0, self._rebuild)  # don't delete the combo inside its own signal
+        self.changed.emit()
+
+    def _layout_names(self) -> list[str]:
+        """Subplot names of the figure's free layout (empty: the Row/Col grid is used)."""
+        from ..layout import LayoutError, is_active, names
+        spec = self.layout_provider() if self.layout_provider is not None else None
+        if not is_active(spec):
+            return []
+        try:
+            return names(spec)
+        except LayoutError:
+            return []
+
+    def _on_cell(self, var: Variable, cell: str) -> None:
+        var.cell = cell
+        self.changed.emit()
+
+    def _on_axis(self, var: Variable, axis: str) -> None:
+        var.axis = axis
         self.changed.emit()
 
     def _on_position(self, var: Variable, attr: str, n: int) -> None:
@@ -403,6 +508,9 @@ class PlotSetup(QWidget):
                     ("Heatmap: file #", ("heatmap", ":index"))]
         if var.display == "heatmap" and var.heat_y and (var.display, var.heat_y) not in [k for _, k in choices]:
             choices.append((f"Heatmap: {var.heat_y} (missing)", ("heatmap", var.heat_y)))
+        heat_y = var.heat_y if var.display in ("heatmap", "heatmap_proj") else ""
+        choices.append(("Heatmap + projections" + (f" ({heat_y.lstrip(':')})" if heat_y else ""),
+                        ("heatmap_proj", heat_y)))
         return choices
 
     def _on_display(self, var: Variable, display: str, heat_y: str = "") -> None:

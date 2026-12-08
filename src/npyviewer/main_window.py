@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QTreeView, QWidget,
 )
 
-from . import __version__
+from . import __version__, procload, procpool
 from .datasets import Dataset, consolidate, natural_key, numpy_files_in, unique_labels
 from .export import export_script
 from .figures import FigureStore, describe, same_figure, snapshot, variables_of
@@ -25,6 +25,8 @@ from .plotspec import evaluate_all, from_json, to_json
 from .settings import Settings
 from .settings_dialog import SettingsDialog
 from .widgets import FIGURE, DataTree, DetailPanel, PlotSetup
+from .widgets.user_dialogs import PackagesDialog, UserFunctionsDialog, apply_user_functions
+from .widgets.data_tree import item_texts
 
 FILE_FILTER = "NumPy files (*.npy *.npz);;All files (*)"
 
@@ -42,8 +44,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = Settings.load()
         self.evaluator = Evaluator(self.settings.compute_threads)
+        procpool.configure(self.settings.processes())  # helper processes start in the background
         self._job = None
         self._job_meta = ([], None, 0.0)
+        self._busy = None  # progress dialog kept open while many files are being set up
+        self._busy_pumped = 0.0
         self._want_redraw = False
         self._poll = QTimer(self)
         self._poll.timeout.connect(self._poll_job)
@@ -64,6 +69,9 @@ class MainWindow(QMainWindow):
         self.plot_setup = PlotSetup()
         self.plot_setup.root_provider = lambda: self.current.data if self.current else None
         self.plot_setup.expression_tester = self._try_expression
+        self.plot_setup.layout_provider = lambda: self.detail.figure.layout
+        self.detail.figure.variables_provider = lambda: self.plot_setup.vars
+        self.detail.figure.layout_changed = self.plot_setup._rebuild
         self.tree.columns_provider = self.plot_setup.columns
         self.tree.cells_provider = self.plot_setup.cells
         self.tree.pathSelected.connect(self.plot_setup.set_selection)
@@ -99,6 +107,10 @@ class MainWindow(QMainWindow):
         self.resize(1300, 800)
         self._restore_window_state()
         self._update_title()
+        error = apply_user_functions()
+        if error:
+            QTimer.singleShot(0, lambda: self.statusBar().showMessage(
+                "Your user functions have an error and are not used - Tools → User functions", 15000))
         if self.settings.remember_plot:
             self.plot_setup.set_variables(from_json(QSettings().value("plot/variables", "[]", type=str)))
         self.detail.show_message(
@@ -139,6 +151,12 @@ class MainWindow(QMainWindow):
                             "User guide: how everything works (F1)")
         self.act_keys = act("&Keyboard shortcuts", lambda: self.show_help("keys"))
         self.act_about = act("&About NPY Viewer", self.show_about)
+        self.act_user_functions = act("&User functions…", self.open_user_functions, QKeySequence("Ctrl+U"),
+                                      "Your own Python functions and imports for expressions")
+        self.act_group_params = act("&Group parameters…", self.open_group_params, QKeySequence("Ctrl+G"),
+                                    "Per-group values of gparam(...) in expressions, e.g. fit start values")
+        self.act_packages = act("Install Python &packages…", self.open_packages, None,
+                                "Install extra packages such as scipy into the viewer's Python")
 
         file_menu = self.menuBar().addMenu("&File")
         for a in (self.act_open, self.act_add, self.act_folder, self.act_add_folder, None, self.act_reload,
@@ -149,6 +167,11 @@ class MainWindow(QMainWindow):
         self.figures_menu.aboutToShow.connect(self._fill_figures_menu)
         self._fill_figures_menu()
         self.plot_setup.set_figures_menu(self.figures_menu)
+
+        tools_menu = self.menuBar().addMenu("&Tools")
+        tools_menu.addAction(self.act_user_functions)
+        tools_menu.addAction(self.act_group_params)
+        tools_menu.addAction(self.act_packages)
 
         help_menu = self.menuBar().addMenu("&Help")
         self.act_help.setText("&User guide")
@@ -207,7 +230,10 @@ class MainWindow(QMainWindow):
         parts = [where, _human_size(total)]
         if seconds is not None:
             threads = self.settings.load_threads
-            parts.append(f"loaded in {seconds:.2f} s" + (f" ({threads} at a time)" if n > 1 and threads > 1 else ""))
+            helpers = getattr(self, "_loaded_by_helpers", 0)
+            how = (f" ({helpers} helper process{'es' * (helpers != 1)})" if helpers else
+                   f" ({threads} at a time)" if n > 1 and threads > 1 else "")
+            parts.append(f"loaded in {seconds:.2f} s" + how)
         if self.settings.allow_pickle:
             parts.append("pickle on")
         # a permanent field: temporary messages (showMessage) cover it and it comes back
@@ -315,21 +341,28 @@ class MainWindow(QMainWindow):
         if not replace:
             already = {d.path.resolve() for d in self.datasets}
             paths = [p for p in paths if p.resolve() not in already]
+        self._cancel_job()
         new, seconds = self._load_paths(paths)
-        if not new and not replace:
-            return
-        if replace:
-            self.datasets = []
-            self.tree.clear_datasets()
-            self.current = None
-        expand = len(self.datasets) + len(new) == 1
-        self.datasets.extend(new)
-        self.tree.add_datasets(new, expand=expand)
-        self._relabel()
-        if not self.datasets:
-            self.detail.show_message("No file loaded.")
-        self._update_title()
-        self._update_status(seconds)
+        try:
+            if not new and not replace:
+                return
+            if replace:
+                self.datasets = []
+                self.tree.clear_datasets()
+                self.current = None
+                self.evaluator.forget()
+            expand = len(self.datasets) + len(new) == 1
+            self.datasets.extend(new)
+            self.tree.add_datasets(new, expand=expand, progress=self._pump_busy)
+            self._pump_busy()
+            self._relabel()
+            if not self.datasets:
+                self.detail.show_message("No file loaded.")
+            self._update_title()
+            self._update_status(seconds)
+            self._pump_busy()
+        finally:
+            self._done_busy()
         self._update_figure()
 
     def reload(self) -> None:
@@ -337,25 +370,32 @@ class MainWindow(QMainWindow):
             return
         enabled = {d.path: d.enabled for d in self.datasets}
         current = self.current.path if self.current else None
+        self._cancel_job()
         new, seconds = self._load_paths([d.path for d in self.datasets])
-        self.datasets = new
-        self.tree.clear_datasets()
-        self.current = None
-        for ds in new:
-            ds.enabled = enabled.get(ds.path, True)
-        self.tree.add_datasets(new, expand=len(new) == 1)
-        for i in range(self.tree.topLevelItemCount()):  # re-expand the file that was selected
-            item = self.tree.topLevelItem(i)
-            if len(new) > 1 and item.dataset.path == current:
-                item.setExpanded(True)
-        self._relabel()
-        self._update_title()
-        self._update_status(seconds)
+        try:
+            self.datasets = new
+            self.evaluator.forget()  # the data may have changed
+            self.tree.clear_datasets()
+            self.current = None
+            for ds in new:
+                ds.enabled = enabled.get(ds.path, True)
+            self.tree.add_datasets(new, expand=len(new) == 1, progress=self._pump_busy)
+            for i in range(self.tree.topLevelItemCount()):  # re-expand the file that was selected
+                item = self.tree.topLevelItem(i)
+                if len(new) > 1 and item.dataset.path == current:
+                    item.setExpanded(True)
+            self._pump_busy()
+            self._relabel()
+            self._update_title()
+            self._update_status(seconds)
+        finally:
+            self._done_busy()
         self._update_figure()
 
     def close_dataset(self, ds: Dataset) -> None:
         if ds in self.datasets:
             self.datasets.remove(ds)
+            self.evaluator.forget()  # frees the closed file's rows (the rest is recomputed)
             self.tree.remove_dataset(ds)
             self._relabel()
             if self.current is ds:
@@ -367,6 +407,7 @@ class MainWindow(QMainWindow):
             self._update_figure()
 
     def close_all(self) -> None:
+        self.evaluator.forget()
         self.datasets = []
         self.current = None
         self.tree.clear_datasets()
@@ -394,8 +435,10 @@ class MainWindow(QMainWindow):
             if progress is not None:
                 n = loaded_count[0] + done
                 progress.setValue(min(n, len(paths)))
+                helpers = getattr(self, "_loaded_by_helpers", 0)
                 progress.setLabelText(f"Loaded {n} / {len(paths)} files"
-                                      + (f"  ({workers} at a time)" if workers > 1 else ""))
+                                      + (f"  ({helpers} helper process{'es' * (helpers != 1)})" if helpers else
+                                         f"  ({workers} at a time)" if workers > 1 else ""))
             QApplication.processEvents()
 
         def cancelled():
@@ -404,8 +447,14 @@ class MainWindow(QMainWindow):
         results, errors = [None] * len(paths), []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            batch = load_many(paths, self.settings.load_options(), workers,
-                              on_progress=on_progress, cancelled=cancelled)
+            self._loaded_by_helpers = 0
+            if procload.worth_it(len(paths), self.settings.load_options()):  # in the helper processes
+                self._loaded_by_helpers = procpool.get_pool().ready
+                batch = procload.load_many(paths, self.settings.load_options(),
+                                           on_progress=on_progress, cancelled=cancelled)
+            else:
+                batch = load_many(paths, self.settings.load_options(), workers,
+                                  on_progress=on_progress, cancelled=cancelled)
             results = batch.results
             errors += [(i, msg) for i, msg in batch.errors]
             need = batch.need_pickle
@@ -415,8 +464,12 @@ class MainWindow(QMainWindow):
                 QApplication.setOverrideCursor(Qt.WaitCursor)
                 if ok:  # second pass: only the files that need pickle
                     loaded_count[0] = len(paths) - len(need)
-                    again = load_many(paths, self.settings.load_options(allow_pickle=True), workers,
-                                      indices=need, on_progress=on_progress, cancelled=cancelled)
+                    if procload.worth_it(len(need), self.settings.load_options(allow_pickle=True)):
+                        again = procload.load_many(paths, self.settings.load_options(allow_pickle=True),
+                                                   indices=need, on_progress=on_progress, cancelled=cancelled)
+                    else:
+                        again = load_many(paths, self.settings.load_options(allow_pickle=True), workers,
+                                          indices=need, on_progress=on_progress, cancelled=cancelled)
                     for i in need:
                         results[i] = again.results[i]
                     errors += again.errors
@@ -441,22 +494,71 @@ class MainWindow(QMainWindow):
         return loaded, time.perf_counter() - t0
 
     def _consolidate(self, loaded: list[Dataset]) -> None:
-        """Stack same-shaped arrays of the files (datasets.consolidate) in a thread,
-        keeping the window responsive."""
-        done = threading.Event()
-        worker = threading.Thread(target=lambda: (consolidate(loaded), done.set()), daemon=True)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            worker.start()
-            t0 = time.perf_counter()
-            while not done.wait(0.03):
-                if time.perf_counter() - t0 > 0.3:
-                    self.statusBar().showMessage("Arranging same-shaped arrays of the files for fast computing…")
-                QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
-            worker.join()
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.statusBar().clearMessage()
+        """Stack same-shaped arrays of the files (datasets.consolidate) and prepare
+        the tree's texts - in the background, with a progress dialog that can be
+        skipped (the data stays valid either way, only the speed-up is lost).
+
+        The dialog stays open as self._busy ("Preparing the file list...") until
+        open_files / reload have built the tree; _done_busy() closes it."""
+        state = {"done": 0, "total": 0, "cancel": False, "finished": threading.Event(), "texts": 0}
+
+        def progress(done, total):
+            state["done"], state["total"] = done, total
+
+        def run():
+            try:
+                consolidate(loaded, cancelled=lambda: state["cancel"], progress=progress,
+                            workers=max(1, min(4, self.settings.load_threads)))
+                for k, ds in enumerate(loaded):  # tree texts (previews) here, not in the GUI thread
+                    ds.tree_texts = item_texts(ds.data)
+                    state["texts"] = k + 1
+            finally:
+                state["finished"].set()
+
+        threading.Thread(target=run, name="npyviewer-stack", daemon=True).start()
+        if len(loaded) < 2000 and state["finished"].wait(0.3):
+            return  # quick: no dialog
+        dialog = QProgressDialog("Arranging same-shaped arrays of the files for fast computing…",
+                                 "Skip", 0, 100, self)
+        dialog.setWindowTitle("NPY Viewer")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        self._busy, self._busy_pumped = dialog, 0.0
+        while not state["finished"].wait(0.03):
+            if state["texts"]:
+                dialog.setCancelButton(None)
+                dialog.setMaximum(len(loaded))
+                dialog.setValue(state["texts"])
+                dialog.setLabelText("Preparing the file list…")
+            elif state["total"]:
+                dialog.setMaximum(state["total"])
+                dialog.setValue(min(state["done"], state["total"]))
+                dialog.setLabelText(f"Arranging same-shaped arrays for fast computing…\n"
+                                    f"{state['done']} / {state['total']} arrays")
+            if dialog.wasCanceled():
+                state["cancel"] = True
+            QApplication.processEvents()
+        dialog.setCancelButton(None)
+        dialog.setMaximum(0)  # busy indicator while the tree is built
+        dialog.setLabelText("Preparing the file list…")
+        QApplication.processEvents()
+
+    def _pump_busy(self) -> None:
+        """Keep the window (and the busy dialog) repainting during long GUI-thread work."""
+        if self._busy is None:
+            return
+        now = time.perf_counter()
+        if now - self._busy_pumped > 0.03:
+            self._busy_pumped = now
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
+    def _done_busy(self) -> None:
+        if self._busy is not None:
+            self._busy.close()
+            self._busy.deleteLater()
+            self._busy = None
 
     def _confirm_pickle(self, path: Path, batch: bool = False, count: int = 1) -> bool:
         """Returns True if the file(s) should be loaded with pickle this time."""
@@ -510,17 +612,19 @@ class MainWindow(QMainWindow):
             QSettings().setValue("plot/variables", to_json(variables))
         included = [d for d in self.datasets if d.enabled]
         cur = self.current if self.current in self.datasets else (included[0] if included else None)
-        targets = included + ([cur] if cur is not None and cur not in included else [])
-        self._cancel_job()  # anything still running is outdated (finished values stay cached)
+        self._cancel_job()  # anything still running is outdated (finished results are kept)
         self._agg_task = None
         self._want_redraw = self._want_redraw or redraw
-        self._job = self.evaluator.start(variables, targets, prune=True)
+        # all loaded files are computed (ticking only selects rows); fmean & co. use the ticked ones
+        self._job = self.evaluator.start(variables, list(self.datasets), prune=True, population=included)
         self._job_meta = (included, cur, time.perf_counter())
         self._job_applied = False
         # small computations: wait a moment and update at once (no flicker); longer
         # ones continue in the background with a progress bar in the status bar
         if self._job.finished.wait(0.15):
             self._job_applied = True
+            if self._job.total:
+                self._set_compute_details(self._job, time.perf_counter() - self._job_meta[2])
             self._apply_job()
         if not (self._job_applied and self._agg_task is None):
             self._poll.start(40)
@@ -546,11 +650,13 @@ class MainWindow(QMainWindow):
                 self._poll.stop()
                 self.statusBar().showMessage("Computation cancelled - the figure shows the previous state", 6000)
                 return
+            wall = max(getattr(job, "finished_at", now) - self._job_meta[2], 1e-9)
+            if job.total:
+                self._set_compute_details(job, wall)
             if elapsed > 0.25:
-                wall = max(getattr(job, "finished_at", now) - self._job_meta[2], 1e-9)
                 self._last_compute_note = (
                     f"Computed {job.total} value{'s' * (job.total != 1)} in {wall:.1f} s - "
-                    f"on average {job.cpu_seconds / wall:.1f} of {self.evaluator.workers} threads busy")
+                    f"on average {job.cpu_seconds / wall:.1f} of {self._cores_text(job)} busy")
                 self.statusBar().showMessage(self._last_compute_note, 10000)
             self._apply_job()
             if self._agg_task is None:
@@ -569,6 +675,38 @@ class MainWindow(QMainWindow):
             return
         self._poll.stop()
 
+    def open_user_functions(self) -> None:
+        def applied():
+            self.plot_setup.changed.emit()  # expressions using them are recomputed
+        UserFunctionsDialog(self, on_applied=applied).exec()
+
+    def open_group_params(self) -> None:
+        from .widgets.group_params import GroupParamsDialog
+        if getattr(self, "_group_params", None) is None:
+            self._group_params = GroupParamsDialog(lambda: self.plot_setup.vars, self.plot_setup.changed.emit, self)
+        job = self._job
+        self._group_params.refresh(job.group_parameters() if job is not None and job.is_finished else {})
+        self._group_params.show()
+        self._group_params.raise_()
+
+    def open_packages(self) -> None:
+        PackagesDialog(self).exec()
+
+    def _cores_text(self, job) -> str:
+        pool = procpool.get_pool()
+        if getattr(job, "used_processes", False) and pool is not None:
+            return f"{self.evaluator.workers} threads + {pool.ready} helper processes"
+        return f"{self.evaluator.workers} threads"
+
+    def _set_compute_details(self, job, wall: float) -> None:
+        """Tooltip of the status bar: how each variable was computed, and where the time went."""
+        lines = [f"<b>Last computation</b> ({len(job.datasets)} files): {wall:.2f} s",
+                 f"parallel work: {job.cpu_seconds:.2f} s of CPU on {self._cores_text(job)}",
+                 f"single-threaded bookkeeping: {job.serial_seconds:.2f} s", ""]
+        for name, mode in job.modes.items():
+            lines.append(f"<b>{name}</b>: {mode}")
+        self.statusBar().setToolTip("<br>".join(lines))
+
     def _cancel_job(self) -> None:
         if self._job is not None and not self._job.is_finished:
             self._job.cancelled = True
@@ -578,9 +716,11 @@ class MainWindow(QMainWindow):
     def _apply_job(self) -> None:
         job = self._job
         included, cur, _ = self._job_meta
-        current_values = job.values(cur) if cur is not None else evaluate_all(job.variables, None)
+        current_values = job.values(cur) if cur is not None else evaluate_all(job.public_variables, None)
         all_results = [(d.label, job.values(d)) for d in included]
         self.plot_setup.show_results(current_values, all_results)
+        if getattr(self, "_group_params", None) is not None and self._group_params.isVisible():
+            self._group_params.refresh(job.group_parameters())
         if self._want_redraw:
             self._start_figure_phase(job, included, all_results)
 
@@ -588,24 +728,24 @@ class MainWindow(QMainWindow):
     def _start_figure_phase(self, job, included, all_results) -> None:
         """Averaged curves the figure needs: from the cache, or computed in the background."""
         opts = self.detail.figure.options()
-        sig_of = dict(zip((v.name for v in job.variables), job.sigs))
+        sig_of = dict(zip((v.name for v in job.public_variables), job.public_sigs))
         files = tuple(id(d) for d in included)
         plan = []  # (cache key, key within these results, var, xvar, fvar)
-        for var, xvar, fvar in aggregate_requests(job.variables):
+        for var, xvar, fvar in aggregate_requests(job.public_variables):
             name_key = aggregate_key(var, xvar, fvar, opts)
             uses_f = fvar is not None and var.display == "mean_by_f"
             key = (name_key, sig_of.get(var.name), sig_of.get(xvar.name) if xvar is not None else None,
                    sig_of.get(fvar.name) if uses_f else None, files)
             plan.append((key, name_key, var, xvar, fvar))
         missing = [p for p in plan if p[0] not in self._agg_cache]
-        task = {"plan": plan, "variables": job.variables, "results": all_results, "done": threading.Event(),
+        task = {"plan": plan, "variables": job.public_variables, "results": all_results, "done": threading.Event(),
                 "counter": [0, 0.0], "total": len(included) * len(missing), "cancel": False,
                 "computed": {}, "error": None, "started": time.perf_counter()}
         if not missing:
             task["done"].set()
             self._finish_figure_phase(task)
             return
-        fvar = next((v for v in job.variables if v.role == "f"), None)
+        fvar = next((v for v in job.public_variables if v.role == "f"), None)
 
         def work():
             try:
@@ -660,7 +800,7 @@ class MainWindow(QMainWindow):
     def _try_expression(self, upto, expr: str):
         included = [d for d in self.datasets if d.enabled]
         ds = self.current if self.current in self.datasets else (included[0] if included else None)
-        return self.evaluator.try_expression(upto, expr, ds)
+        return self.evaluator.try_expression(upto, expr, ds, population=included)
 
     def export_figure_script(self) -> None:
         included = [d for d in self.datasets if d.enabled]
@@ -676,6 +816,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         fv = self.detail.figure
+        fv.wait_drawn()
         text = export_script(
             variables, included,
             self._compute_now(variables, included),
@@ -813,12 +954,13 @@ class MainWindow(QMainWindow):
         self.tree.max_children = self.settings.max_children
         self.detail.set_precision(self.settings.float_precision)
         self.evaluator.set_workers(self.settings.compute_threads)
+        procpool.configure(self.settings.processes())
         self.act_pickle.blockSignals(True)
         self.act_pickle.setChecked(self.settings.allow_pickle)
         self.act_pickle.blockSignals(False)
         # reload only if something that affects loading or display changed
         if replace(self.settings, load_threads=old.load_threads, remember_plot=old.remember_plot,
-                   compute_threads=old.compute_threads) != old:
+                   compute_threads=old.compute_threads, compute_processes=old.compute_processes) != old:
             self.reload()
 
     # --------------------------------------------------------- drag & drop
