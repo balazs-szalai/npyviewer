@@ -104,25 +104,30 @@ def load_many(paths, opts, indices=None, on_progress=None, cancelled=None, max_b
         for (path, shape, dtype), members in groups.items():
             if len(members) < min_files:
                 continue
-            block = shm.empty((len(members),) + tuple(shape), dtype)
+            block = shm.empty((len(members),) + tuple(shape), dtype, force=True)
+            desc = shm.describe(block)
+            if desc is None:  # no shared memory: these arrays come back through the pipe
+                continue
             for row, i in enumerate(members):
-                assign.setdefault(i, []).append((path, block[row]))
+                assign.setdefault(i, []).append((path, desc, row, block[row]))
 
         # 3. the helpers copy into the stacks and send the rest
         def store_chunk(cid):
             mine = {i: assign[i] for i in chunks[cid] if i in assign}
+            send = {i: [(p, d, k) for p, d, k, _row in entries] for i, entries in mine.items()}
+            rows = {i: [(p, row) for p, _d, _k, row in entries] for i, entries in mine.items()}
             pid = owner.get(cid)
             reply = None
             if pid is not None:
                 try:
-                    reply = pool.call(("store", cid, mine), pid=pid)
+                    reply = pool.call(("store", cid, send), pid=pid)
                 except Exception:  # noqa: BLE001
                     reply = None
             if reply is None or reply[0] != "stored":  # the helper is gone: read these files here
-                return [(i, _load_here(paths[i], opts, mine.get(i, ()))) for i in chunks[cid] if i in info]
+                return [(i, _load_here(paths[i], opts, rows.get(i, ()))) for i in chunks[cid] if i in info]
             out = []
             for i, data in reply[1]:
-                for path, row in mine.get(i, ()):
+                for path, row in rows.get(i, ()):
                     if path == ():
                         data = row
                     else:

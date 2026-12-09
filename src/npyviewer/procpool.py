@@ -103,13 +103,15 @@ def _worker_main(conn, control_name: str) -> None:  # runs in the helper process
             if kind == "ping":
                 reply = ("ok", os.getpid())
             elif kind in ("load", "store", "drop"):
-                reply = _loading(kind, task, held)
+                reply = _loading(kind, task, held, cache)
             elif kind == "eval":
                 (_, job_id, expr, version, source, inputs, stacks, per_file, out, start, n) = task
                 if version != user_version:
                     names = userscript.run(source) if source else {}
                     expressions.set_user_namespace(names, version, source)
                     user_version = version
+                if out is not None:  # the shared result array, by its explicit reference
+                    out = shm.attach(out, cache)
                 reply = ("done", _evaluate_chunk(control, job_id, expr, inputs, stacks, per_file, out, start, n),
                          time.process_time() - cpu0)
             else:
@@ -168,7 +170,7 @@ def _leaf_parent(data, path):
     return data
 
 
-def _loading(kind, task, held):
+def _loading(kind, task, held, cache):
     """Parallel loading in two steps (procload.py). "load": read the files of a chunk,
     keep them, report their stackable arrays; "store": copy those into the shared
     stacks the main process made, send the rest; "drop": forget held files."""
@@ -210,8 +212,14 @@ def _loading(kind, task, held):
     if files is None:
         return ("lost",)
     out = []
+    stacks = {}
     for i, data in files.items():
-        for path_, row in assign.get(i, ()):
+        for path_, desc, k in assign.get(i, ()):
+            # the stack by its explicit reference: never a copy (a small stack would otherwise be
+            # pickled by value, and the values written into that copy would be lost)
+            if desc not in stacks:
+                stacks[desc] = shm.attach(desc, cache)
+            row = stacks[desc][k]
             if path_ == ():
                 row[...] = data
                 data = None

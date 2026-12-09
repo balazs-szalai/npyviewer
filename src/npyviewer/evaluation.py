@@ -41,6 +41,33 @@ from .plotspec import Variable
 _BASE: dict | None = None
 _MISSING = object()
 
+# Names every expression can use for the file it is computed for (file keys of the same
+# name win): its path, the name of its folder (e.g. one folder per run) and so on.
+FILE_NAMES = ("file_path", "folder", "file_name", "path_parts")
+
+
+def file_name_value(ds, name: str):
+    p = ds.path
+    if name == "file_path":
+        return str(p)
+    if name == "folder":
+        return p.parent.name
+    if name == "file_name":
+        return p.stem
+    if name == "path_parts":
+        return tuple(p.parts)
+    raise KeyError(name)
+
+
+def _file_value(ds, name: str):
+    """A top-level key of the file, or one of FILE_NAMES - or _MISSING."""
+    data = ds.data
+    if isinstance(data, dict) and name in data:
+        return data[name]
+    if name in FILE_NAMES:
+        return file_name_value(ds, name)
+    return _MISSING
+
 
 def _base() -> dict:
     global _BASE
@@ -576,6 +603,10 @@ class Evaluator:
         job = self.compute(upto, [ds] if ds is not None else [])
         ns = file_namespace(ds.data if ds is not None else None)
         if ds is not None:
+            data = ds.data
+            for name in FILE_NAMES:  # (a key of the file with the same name wins)
+                if not (isinstance(data, dict) and name in data):
+                    ns[name] = file_name_value(ds, name)
             for name, value in job.values(ds).items():
                 if not isinstance(value, Exception):
                     ns[name] = value
@@ -755,6 +786,7 @@ class Evaluator:
             for ds in job.datasets:
                 if isinstance(ds.data, dict):
                     keys.update(k for k in ds.data if isinstance(k, str))
+            keys.update(FILE_NAMES)
             job._file_keys = keys
         return keys
 
@@ -763,6 +795,10 @@ class Evaluator:
         over d, as in evaluate_all), then the variables it uses (failed ones left out)."""
         data = ds.data
         local = {"d": data}
+        expr = job.variables[i].expr or ""
+        for name in FILE_NAMES:
+            if name in expr:  # (cheap test; the path names are made only when used)
+                local[name] = file_name_value(ds, name)
         if isinstance(data, dict):
             for k, v in data.items():
                 if isinstance(k, str) and k.isidentifier() and not keyword.iskeyword(k):
@@ -842,7 +878,7 @@ class Evaluator:
             elif name == "d":
                 values = [ds.data for ds in files]
             elif name in keys:
-                values = [ds.data.get(name, _MISSING) if isinstance(ds.data, dict) else _MISSING for ds in files]
+                values = [_file_value(ds, name) for ds in files]
             elif name in base:
                 continue
             else:
@@ -855,8 +891,9 @@ class Evaluator:
             for k, v in enumerate(values):
                 if v is not _MISSING and not isinstance(v, Exception):
                     per_file[k][name] = v
+        out_desc = shm.describe(plan.out) if plan.out is not None else None  # an explicit reference, never a copy
         task = ("eval", job.id, expr, expressions.USER_VERSION, expressions.USER_SOURCE, inputs, stacked,
-                per_file, plan.out, start, len(files))
+                per_file, out_desc, start, len(files))
         try:
             reply = plan.pool.call(task, wait=False)  # all helpers busy: this thread computes it
         except procpool.WorkerDied as e:
@@ -1296,7 +1333,7 @@ class _ExprTask(_Task):
                 key.append(("err", k) if v is _MISSING or isinstance(v, Exception) else id(v))
             for name, col in other:
                 v = col.value_for(ds) if col is not None else (
-                    ds.data.get(name, _MISSING) if isinstance(ds.data, dict) else _MISSING)
+                    _file_value(ds, name))
                 if v is _MISSING or isinstance(v, Exception):
                     key.append(("err", k))
                     continue
@@ -1393,6 +1430,8 @@ class _ExprTask(_Task):
             return data[name]
         if name == "d":
             return data
+        if name in FILE_NAMES:
+            return file_name_value(ds, name)
         return _MISSING
 
     @staticmethod

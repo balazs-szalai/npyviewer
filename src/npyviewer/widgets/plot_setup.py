@@ -16,22 +16,19 @@ from ..introspect import shape_str, type_name
 from ..expressions import rename_in_expression
 from ..plotspec import Variable, available_names, evaluate_all
 from .expression_dialog import ExpressionDialog
+from .theme import error_color
 
 ROLE_LABELS = {"none": "—", "x": "X", "y": "Y", "f": "File value"}
 ROLE_KEYS = list(ROLE_LABELS)
 STYLE_TIP = (
-    "Lines: one line per file.\n"
-    "Mean / Mean \u00b1 std / Median / Min\u2013max / Sum of files: ONE line computed from all ticked\n"
-    "  files (with a shaded band for \u00b1 std and min\u2013max). Other x grids are interpolated\n"
-    "  onto the first file's x.\n"
-    "Mean per file value: one averaged line per File value (e.g. per temperature).\n"
-    "Heatmap: one row per file (or per row of a 2-D array), colour = value.\n"
-    "Heatmap y axis:\n"
-    "  Heatmap (auto) - the File value variable if there is one, else file names\n"
-    "  Heatmap: <variable> - rows placed at that value (one number per file, e.g.\n"
-    "                        a temperature from the file's metadata or an expression)\n"
-    "  Heatmap: file names / file #\n"
-    "Candidates are variables with role File value or —."
+    "Lines / heatmap: one line per file - and a heatmap for ONE 2-D array, e.g. fstack(y)\n"
+    "  (all files stacked, one row per file) or any 2-D result. x comes from the X, like lines.\n"
+    "Heatmap, y = <variable>: the rows (or every point) placed at that variable's values:\n"
+    "  a number per file (one per row), the same 1-D array for all, or an array per file / a\n"
+    "  2-D array giving every point its own position (e.g. a temperature measured with each point).\n"
+    "  Arrays per file for the X likewise place every point at its own x.\n"
+    "Heatmap + projections: with the mean along x above and the mean of every row at the right.\n"
+    "Averages over files are expressions: fmean(y, x), fmedian(y), fmean(y, by=T), ..."
 )
 COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES = range(8)
 HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Files", "Result"]
@@ -103,7 +100,7 @@ class PlotSetup(QWidget):
         )
         self.hint.setWordWrap(True)
         self.message = QLabel()
-        self.message.setStyleSheet("color: #c82828")
+        self.message.setStyleSheet(f"color: {error_color()}")
 
         def btn(text, slot, tip=""):
             b = QPushButton(text)
@@ -339,7 +336,7 @@ class PlotSetup(QWidget):
                 bad = True
             item.setText(text)
             item.setToolTip(tip)
-            item.setForeground(ERROR_BRUSH if bad else self.palette().text())
+            item.setForeground(QBrush(QColor(error_color())) if bad else self.palette().text())
         self.table.blockSignals(False)
 
     def _rebuild(self) -> None:
@@ -408,7 +405,7 @@ class PlotSetup(QWidget):
             choices = self._style_choices(var)
             for label, _ in choices:
                 style.addItem(label)
-            current = (var.display, var.heat_y if var.display in ("heatmap", "heatmap_proj") else "")
+            current = (var.display, var.heat_y if var.display in ("lines", "heatmap_proj") else "")
             keys = [k for _, k in choices]
             style.setCurrentIndex(keys.index(current) if current in keys else 0)
             style.setEnabled(var.role == "y")
@@ -493,24 +490,14 @@ class PlotSetup(QWidget):
 
     def _style_choices(self, var: Variable) -> list[tuple[str, tuple[str, str]]]:
         """(label, (display, heat_y)) entries for the Style combo of `var`."""
-        choices = [("Lines", ("lines", "")),
-                   ("Mean of files", ("mean", "")),
-                   ("Mean \u00b1 std of files", ("mean_std", "")),
-                   ("Median of files", ("median", "")),
-                   ("Min\u2013max of files", ("minmax", "")),
-                   ("Sum of files", ("sum", "")),
-                   ("Mean per file value", ("mean_by_f", "")),
-                   ("Heatmap (auto)", ("heatmap", ""))]
-        for v in self.vars:
-            if v is not var and (v.role in ("f", "none") or v.name == var.heat_y):
-                choices.append((f"Heatmap: {v.name}", ("heatmap", v.name)))
-        choices += [("Heatmap: file names", ("heatmap", ":name")),
-                    ("Heatmap: file #", ("heatmap", ":index"))]
-        if var.display == "heatmap" and var.heat_y and (var.display, var.heat_y) not in [k for _, k in choices]:
-            choices.append((f"Heatmap: {var.heat_y} (missing)", ("heatmap", var.heat_y)))
-        heat_y = var.heat_y if var.display in ("heatmap", "heatmap_proj") else ""
-        choices.append(("Heatmap + projections" + (f" ({heat_y.lstrip(':')})" if heat_y else ""),
-                        ("heatmap_proj", heat_y)))
+        choices = [("Lines / heatmap", ("lines", ""))]
+        names = [v.name for v in self.vars if v is not var and v.role != "x"]
+        if var.heat_y and var.heat_y not in names:
+            names.append(var.heat_y)
+        choices += [(f"Heatmap, y = {n}" + (" (missing)" if all(v.name != n for v in self.vars) else ""),
+                     ("lines", n)) for n in names]
+        heat_y = var.heat_y if var.display in ("lines", "heatmap_proj") else ""
+        choices.append(("Heatmap + projections" + (f", y = {heat_y}" if heat_y else ""), ("heatmap_proj", heat_y)))
         return choices
 
     def _on_display(self, var: Variable, display: str, heat_y: str = "") -> None:

@@ -3,16 +3,23 @@
 import json
 import keyword
 from dataclasses import asdict, dataclass, field
+from dataclasses import replace as dataclasses_replace
 from typing import Any
 
 from .datapath import path_str, resolve
 from .expressions import base_namespace, evaluate
 
 ROLES = ("none", "x", "y", "f")
-# "lines": one line per file; aggregates: one line from all files; "heatmap"
-AGGREGATES = ("mean", "mean_std", "median", "minmax", "sum", "mean_by_f")
-HEATMAPS = ("heatmap", "heatmap_proj")  # heatmap_proj: with the projections above and to the right
-DISPLAYS = ("lines", *AGGREGATES, *HEATMAPS)
+# "lines": one line per file - or, for one 2-D array (fstack(y), ...), a heatmap;
+# "heatmap_proj": the heatmap with its projections. (Averages over files are expressions:
+# fmean(y) & co.; old setups with the former "... of files" styles are converted.)
+HEATMAPS = ("heatmap_proj",)
+DISPLAYS = ("lines", *HEATMAPS)
+OLD_AGGREGATES = {  # old style -> [(name suffix, expression with {a} = the arguments)]
+    "mean": [("mean", "fmean({a})")], "median": [("median", "fmedian({a})")], "sum": [("sum", "fsum({a})")],
+    "mean_std": [("mean", "fmean({a})"), ("minus_std", "fmean({a}) - fstd({a})"), ("plus_std", "fmean({a}) + fstd({a})")],
+    "minmax": [("mean", "fmean({a})"), ("min", "fminimum({a})"), ("max", "fmaximum({a})")],
+    "mean_by_f": [("mean", "fmean({a})")]}
 
 
 @dataclass
@@ -23,8 +30,8 @@ class Variable:
     role: str = "none"          # "x", "y", "f" (scalar per file) or "none"
     row: int = 1                # subplot position (role "y")
     col: int = 1                # subplot column (roles "y" and "x")
-    display: str = "lines"      # "lines", an aggregate over files, or "heatmap" (role "y")
-    heat_y: str = ""            # heatmap y axis: "" auto, ":name", ":index" or a variable name
+    display: str = "lines"      # "lines" (2-D: heatmap) or "heatmap_proj" (role "y")
+    heat_y: str = ""            # heatmap y positions: a variable name ("": row numbers)
     compute: str = "auto"       # expressions: "auto", "per_file" or "all_files" (evaluation.py)
     remember: bool = False      # keep results of earlier versions (expensive expressions)
     cell: str = ""              # subplot name in a free layout (layout.py); "" = the first / Row-Col
@@ -71,7 +78,7 @@ def evaluate_all(variables: list[Variable], root: Any) -> dict[str, Any]:
 
 
 def available_names(variables: list[Variable], root: Any) -> list[str]:
-    names = [v.name for v in variables]
+    names = [v.name for v in variables] + ["file_path", "folder", "file_name", "path_parts"]
     if isinstance(root, dict):
         names += [k for k in root if isinstance(k, str) and k.isidentifier() and k not in names]
     return names
@@ -122,8 +129,10 @@ def from_json(text: str) -> list[Variable]:
                 role=d.get("role", "none") if d.get("role") in ROLES else "none",
                 row=int(d.get("row", d.get("subplot", 1))),
                 col=int(d.get("col", 1)),
-                display=d.get("display", "lines") if d.get("display") in DISPLAYS else "lines",
-                heat_y=str(d.get("heat_y", "") or ""),
+                display=d.get("display", "lines") if d.get("display") in DISPLAYS or d.get("display") in OLD_AGGREGATES
+                else "lines",
+                # (the old per-file heatmap: "heatmap" with ":name" / ":index" rows - now just lines / heatmap)
+                heat_y="" if str(d.get("heat_y", "") or "").startswith(":") else str(d.get("heat_y", "") or ""),
                 compute=d.get("compute", "auto") if d.get("compute") in ("auto", "per_file", "all_files") else "auto",
                 remember=bool(d.get("remember", False)),
                 cell=str(d.get("cell", "") or ""),
@@ -135,4 +144,33 @@ def from_json(text: str) -> list[Variable]:
             ))
         except (KeyError, TypeError, ValueError):
             continue
+    return convert_old_aggregates(out)
+
+
+def convert_old_aggregates(variables: list[Variable]) -> list[Variable]:
+    """Setups from before: a Y with the style "Mean of files" & co. becomes that variable
+    (no longer drawn) plus expressions fmean(y, x) & co. in its place - the same curves."""
+    names = {v.name for v in variables}
+    out = []
+    for v in variables:
+        funcs = OLD_AGGREGATES.get(v.display)
+        if funcs is None:
+            out.append(v)
+            continue
+        first_x = next((x for x in variables if x.role == "x"), None)
+        xvar = next((x for x in variables if x.role == "x" and x.col == v.col), first_x)
+        by = None
+        if v.display == "mean_by_f":
+            by = next((f.name for f in variables if f.role == "f"), None)
+        drawn = dataclasses_replace(v, role="none", display="lines")
+        out.append(drawn)
+        for new, template in funcs:
+            name = f"{v.name}_{new}"
+            k = 2
+            while name in names:
+                name, k = f"{v.name}_{new}{k}", k + 1
+            names.add(name)
+            args = v.name + (f", {xvar.name}" if xvar is not None else "") + (f", by={by}" if by else "")
+            out.append(dataclasses_replace(v, name=name, path=None, expr=template.format(a=args), display="lines",
+                                           heat_y="", split="", only="", params={}))
     return out

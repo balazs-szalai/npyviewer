@@ -10,22 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..help import IMAGES, TOPICS
-
-STYLE = """
-body { font-size: 10pt; }
-h1 { font-size: 17pt; margin-bottom: 6px; }
-h2 { font-size: 12.5pt; margin-top: 16px; }
-code { font-family: Consolas, 'Courier New', monospace; background: #f0f0f0; }
-pre { font-family: Consolas, 'Courier New', monospace; background: #f4f4f4; padding: 8px; }
-span.c { color: #2a7a2a; }
-table { border-collapse: collapse; margin: 6px 0; }
-th { background: #e8eef6; text-align: left; padding: 4px 8px; }
-td { padding: 4px 8px; border-bottom: 1px solid #e4e4e4; vertical-align: top; }
-td.n { font-weight: bold; color: white; background: #d9480f; text-align: center; width: 18px; }
-p.tip { background: #eef6ee; padding: 6px; border-left: 3px solid #4a9a4a; }
-a { color: #1a5fb4; }
-"""
-
+from .theme import help_css
 
 def _plain(html: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).lower()
@@ -58,7 +43,7 @@ class HelpWindow(QWidget):
         self.browser.setOpenLinks(False)
         self.browser.anchorClicked.connect(self._on_link)
         self.browser.setSearchPaths([str(IMAGES)])
-        self.browser.document().setDefaultStyleSheet(STYLE)
+        self.browser.document().setDefaultStyleSheet(help_css())
 
         left = QWidget()
         lay = QVBoxLayout(left)
@@ -133,6 +118,7 @@ class HelpWindow(QWidget):
         words = [w for w in self.search.text().split() if len(w) > 1]
         fmt = QTextCharFormat()
         fmt.setBackground(QColor("#ffe066"))
+        fmt.setForeground(QColor("#202020"))  # (readable on dark themes too)
         selections, first = [], None
         doc = self.browser.document()
         for word in words:

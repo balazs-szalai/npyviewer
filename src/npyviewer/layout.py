@@ -5,7 +5,9 @@
     D D D
 
 Every name is one subplot; repeating a name makes it span several cells (the cells
-of one name must form a rectangle); "." leaves a cell empty. Any subplot can be
+of one name must form a rectangle); "." leaves a cell empty, and so does a row that
+is shorter than the others (at its end). A subplot no variable is put into is not
+drawn either (the space stays empty). Any subplot can be
 split into its own grid with a line "name = <rows separated by />":
 
     A B
@@ -29,7 +31,8 @@ import re
 
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROPERTIES = ("title", "xlabel", "ylabel", "xmin", "xmax", "ymin", "ymax", "logx", "logy", "equal",
-              "sharex", "sharey", "ylabel_right", "ymin_right", "ymax_right", "logy_right")
+              "sharex", "sharey", "ylabel_right", "ymin_right", "ymax_right", "logy_right",
+              "xticks", "yticks", "xrot")
 
 
 class LayoutError(ValueError):
@@ -44,10 +47,9 @@ def _rows(text: str) -> list[list[str]]:
     rows = [line.split() for line in text.replace("/", "\n").splitlines() if line.strip()]
     if not rows:
         raise LayoutError("the grid is empty")
-    width = len(rows[0])
+    width = max(len(row) for row in rows)
+    rows = [row + ["."] * (width - len(row)) for row in rows]  # shorter rows: empty cells at the end
     for k, row in enumerate(rows):
-        if len(row) != width:
-            raise LayoutError(f"row {k + 1} has {len(row)} cells, the first row has {width}")
         for token in row:
             if token != "." and not NAME.match(token):
                 raise LayoutError(f"'{token}' is not a valid subplot name (letters, digits, _; '.' = empty)")
@@ -145,6 +147,7 @@ def slots(fig, spec) -> dict:
 
 
 ARRANGEMENTS = {"row": "side by side", "column": "below each other", "grid": "in a grid"}
+ALL = "__all__"  # spec["repeat"][ALL]: the whole layout, once per group
 
 
 def blocks(spec) -> list[str]:
@@ -166,7 +169,7 @@ def repeats(spec) -> dict[str, dict]:
     """{block: {"by": variable, "arrange": "row"/"column"/"grid", "ncols": int}}: blocks
     drawn once per group of files with the same value of `by` (spec["repeat"])."""
     try:
-        known = set(blocks(spec))
+        known = set(blocks(spec)) | {ALL}
     except LayoutError:
         return {}
     out = {}
@@ -206,7 +209,8 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
             at_top = top and r0 == 0
             if name in defs and name in counts:
                 if inst is not None:
-                    raise LayoutError(f"'{name}' is repeated inside the repeated '{inst[0]}'")
+                    raise LayoutError(f"'{name}' is repeated inside the repeated "
+                                      + ("whole layout" if inst[0] == ALL else f"'{inst[0]}'"))
                 n, arrange, ncols = counts[name]
                 nr, nc = arrangement(n, arrange, ncols)
                 outer = slot.subgridspec(nr, nc)
@@ -224,8 +228,21 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
     heights = _ratios(spec.get("heights"), len(rows), "row heights")
     if colorbar:
         outer = fig.add_gridspec(1, 2, width_ratios=[40, 1], wspace=0.02)
-        top = outer[0, 0].subgridspec(len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
+        area = outer[0, 0]
         out[None] = outer[0, 1]
+    else:
+        area = None
+    if ALL in counts:  # the whole layout once per group: the groups outside, the layout inside each
+        n, arrange, ncols = counts[ALL]
+        nr, nc = arrangement(n, arrange, ncols)
+        copies = area.subgridspec(nr, nc) if area is not None else fig.add_gridspec(nr, nc)
+        for k in range(n):
+            top = copies[k // nc, k % nc].subgridspec(len(rows), len(rows[0]), height_ratios=heights,
+                                                       width_ratios=widths)
+            place(rows, top, (ALL, k), True)
+        return out
+    if area is not None:
+        top = area.subgridspec(len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
     else:
         top = fig.add_gridspec(len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
     place(rows, top, None, False)

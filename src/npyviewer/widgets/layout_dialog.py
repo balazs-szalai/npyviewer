@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import layout
+from .theme import error_color
 
 COLUMNS = [  # (property, header, kind, tooltip)
     ("title", "Title", "text", "Title above the subplot"),
@@ -30,18 +31,23 @@ COLUMNS = [  # (property, header, kind, tooltip)
     ("ymin_right", "Right min", "num", "Second y axis: empty = automatic"),
     ("ymax_right", "Right max", "num", "Second y axis: empty = automatic"),
     ("logy_right", "Right log", "bool", "Second y axis logarithmic"),
+    ("xticks", "X ticks", "num", "About how many x tick labels (empty: automatic, fitted to the room)"),
+    ("yticks", "Y ticks", "num", "About how many y tick labels (empty: automatic)"),
+    ("xrot", "X rot", "num", "Rotate the x tick labels by this many degrees (e.g. 30)"),
 ]
 
 HELP = (
     "One name per subplot; repeat a name to make it span cells (they must form a rectangle); "
-    "<b>.</b> = empty cell. Split a subplot into its own grid with a line like "
+    "<b>.</b> = empty cell, and a shorter row ends with empty cells (<code>A B</code> / <code>C</code>); "
+    "a subplot without variables is left empty too. Split a subplot into its own grid with a line like "
     "<code>C = c1 c2 / c3 c3</code> (rows separated by /). In the Plot setup, every Y then gets a "
     "<b>Subplot</b> and a <b>Y axis</b> (left / right) instead of Row and Col. "
     "Empty grid: the usual Row/Col layout."
 )
 REPEAT_HELP = (
-    "<b>Repeat per group</b>: a split subplot (a line <code>G = a b / c c</code>) can be drawn once for every "
-    "group of files with the same value of a variable \u2013 each copy of a, b, c shows only that group's files."
+    "<b>Repeat per group</b>: the <b>whole layout</b> \u2013 or one split subplot (a line "
+    "<code>G = a b / c c</code>) \u2013 drawn once for every group of files with the same value of a variable: "
+    "the groups outside, the subplots inside each copy, every copy with only its group's files."
 )
 ARRANGE_KEYS = list(layout.ARRANGEMENTS)
 
@@ -71,7 +77,7 @@ class LayoutDialog(QDialog):
         form.addRow("Row heights:", self.heights)
         form.addRow("Column widths:", self.widths)
         self.message = QLabel()
-        self.message.setStyleSheet("color: #b00020;")
+        self.message.setStyleSheet(f"color: {error_color()};")
         self.message.setWordWrap(True)
         from_rc = QPushButton("From Row/Col")
         from_rc.setToolTip("Start from the current Row/Col arrangement (subplots named A, B, ...) "
@@ -95,7 +101,7 @@ class LayoutDialog(QDialog):
         repeat_info = QLabel(REPEAT_HELP)
         repeat_info.setWordWrap(True)
         self.repeat_table = QTableWidget(0, 4)
-        self.repeat_table.setHorizontalHeaderLabels(["Split subplot", "Repeat per group of", "Copies", "Columns"])
+        self.repeat_table.setHorizontalHeaderLabels(["What", "Repeat per group of", "Copies", "Columns"])
         self.repeat_table.horizontalHeaderItem(1).setToolTip(
             "A variable with one value per file (e.g. a frequency). Empty: not repeated.")
         self.repeat_table.horizontalHeaderItem(3).setToolTip("For 'in a grid': columns (0 = automatic)")
@@ -175,7 +181,7 @@ class LayoutDialog(QDialog):
         self.repeat_table.setRowCount(len(blocks))
         for r, name in enumerate(blocks):
             rr = reps.get(name, {}) or {}
-            label = QLabel(f" {name}")
+            label = QLabel(" (whole layout)" if name == layout.ALL else f" {name}")
             by = QComboBox()
             by.setEditable(True)
             by.addItems([""] + names)
@@ -192,10 +198,6 @@ class LayoutDialog(QDialog):
             for c, w in enumerate((label, by, arrange, ncols)):
                 self.repeat_table.setCellWidget(r, c, w)
         self.repeat_table.resizeColumnsToContents()
-        if not blocks:
-            self.repeat_table.setRowCount(1)
-            self.repeat_table.setCellWidget(0, 0, QLabel(" (no split subplot: add e.g. G = a b / c c)"))
-            self._blocks = []
 
     def _refresh(self) -> None:
         self._collect_table()
@@ -209,7 +211,7 @@ class LayoutDialog(QDialog):
         if layout.is_active(self.spec):
             try:
                 names = layout.names(self.spec)
-                blocks = layout.blocks(self.spec)
+                blocks = [layout.ALL] + layout.blocks(self.spec)
                 if blocks != self._blocks:
                     self._fill_repeats(blocks)
                 reps = layout.repeats(self.spec)
@@ -289,7 +291,7 @@ class LayoutDialog(QDialog):
         if layout.is_active(self.spec):
             keep = set(layout.names(self.spec))
             self.spec["subplots"] = {k: v for k, v in self.spec.get("subplots", {}).items() if k in keep and v}
-            blocks = set(layout.blocks(self.spec))
+            blocks = set(layout.blocks(self.spec)) | {layout.ALL}
             self.spec["repeat"] = {k: v for k, v in (self.spec.get("repeat") or {}).items() if k in blocks}
         return copy.deepcopy(self.spec)
 

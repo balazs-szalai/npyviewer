@@ -21,7 +21,7 @@ from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpecFromSubplotSpec
 
 from . import heatmap_core
-from .plotspec import HEATMAPS, AGGREGATES, Variable
+from .plotspec import HEATMAPS, Variable
 
 STYLES = {
     "Lines": dict(ls="-"),
@@ -32,10 +32,6 @@ LINESTYLES = ["-", "--", ":", "-."]
 COMPLEX_MODES = ["Re & Im", "Abs", "Phase", "Re", "Im"]
 FILE_COLOR_MODES = ["Auto", "Cycle", "Colormap"]
 HEAT_ROW_MODES = ["Fill gaps", "Equal height"]
-AGG_GRID_MODES = {  # label -> heatmap_core.aggregate(grid=...); "per_grid" groups first
-    "x of first file": "first", "each x grid separately": "per_grid",
-    "common x (full range)": "union", "common x (overlap)": "overlap", "x bins": "bins",
-}
 HEAT_DUPLICATE_MODES = {  # label -> heatmap_core.heatmap(duplicates=...)
     "Split row": "split", "Average": "mean", "Median": "median",
     "First file": "first", "Last file": "last",
@@ -43,7 +39,48 @@ HEAT_DUPLICATE_MODES = {  # label -> heatmap_core.heatmap(duplicates=...)
 FAVOURITE_CMAPS = ["viridis", "plasma", "inferno", "magma", "cividis", "turbo",
                    "RdBu_r", "coolwarm", "seismic", "twilight", "gray"]
 MAX_LEGEND_ENTRIES = 12
-LEGEND_BEST_MAX_POINTS = 20_000  # above this, legends go to a fixed corner (placing them is slow)
+LEGEND_BEST_MAX_POINTS = 20_000
+PAGES = {  # name -> (width, height) in cm; None: the window
+    "Window": None, "Auto (as large as needed)": None, "1 column (8.6 \u00d7 6.5 cm)": (8.6, 6.5), "2 columns (17.8 \u00d7 11 cm)": (17.8, 11.0),
+    "A4 page width (16 \u00d7 10 cm)": (16.0, 10.0), "Slide 16:9 (25.4 \u00d7 14.3 cm)": (25.4, 14.3),
+    "Poster panel (30 \u00d7 20 cm)": (30.0, 20.0), "Custom": "custom"}
+SPACINGS = {  # name -> constrained layout (w_pad, h_pad in inches, wspace, hspace as fractions)
+    "Tight": (1 / 72, 1 / 72, 0.0, 0.0), "Normal": (3 / 72, 3 / 72, 0.02, 0.02),
+    "Loose": (6 / 72, 6 / 72, 0.05, 0.05), "Very loose": (10 / 72, 10 / 72, 0.1, 0.1)}
+AUTO_PAGE = "Auto (as large as needed)"  # the window's size, grown by textfit until the texts fit
+TEXT_SIZES = ["auto", "6", "7", "8", "9", "10", "11", "12", "14", "16", "18", "20"]
+
+
+def page_size_cm(opts) -> tuple | None:
+    """The figure's size in cm, or None for the window's size."""
+    size = PAGES.get(getattr(opts, "page", "Window"))
+    if size == "custom":
+        return (max(2.0, float(opts.page_w)), max(2.0, float(opts.page_h)))
+    return size
+
+
+def apply_text_and_spacing(fig, opts) -> None:
+    """Base text size (everything scales with it) and the room between subplots."""
+    size = float(getattr(opts, "text_size", 0) or 0)
+    if size > 0 and abs(size - 10.0) > 1e-6:
+        from matplotlib.text import Text
+        factor = size / 10.0
+        for t in fig.findobj(Text):
+            if t is fig.patch:
+                continue
+            t.set_fontsize(t.get_fontsize() * factor)
+        for ax in fig.axes:  # tick labels are made while drawing: their size as a setting
+            labelsize = 10.0 * factor
+            ax.tick_params(labelsize=labelsize)
+            ax.xaxis.offsetText.set_fontsize(labelsize)
+            ax.yaxis.offsetText.set_fontsize(labelsize)
+    engine = fig.get_layout_engine()
+    pads = SPACINGS.get(getattr(opts, "spacing", "Normal"))
+    if engine is not None and pads is not None and hasattr(engine, "set"):
+        try:
+            engine.set(w_pad=pads[0], h_pad=pads[1], wspace=pads[2], hspace=pads[3])
+        except TypeError:
+            pass  # above this, legends go to a fixed corner (placing them is slow)
 
 EMPTY_TEXT = (
     "Nothing to plot yet.\n\n"
@@ -71,10 +108,15 @@ class PlotOptions:
     heat_duplicates: str = "Split row"  # heatmap rows with the same y value
     share_x_all: bool = False  # one x range for every subplot (default: shared per column)
     share_y_all: bool = False  # one y range for every subplot
-    agg_grid: str = "x of first file"  # how aggregates combine files with different x
     layout: dict = field(default_factory=dict)  # free subplot layout (layout.py); empty: Row/Col grid
     split_share_y: bool = True  # panels of a split subplot (Variable.split) share their y range
     split_share_x: bool = False  # ... and their x range (off: e.g. spectra around different frequencies)
+    page: str = "Window"        # figure size: the window, a preset (PAGES) or "Custom" (page_w x page_h cm)
+    page_w: float = 16.0
+    page_h: float = 10.0
+    text_size: float = 0.0      # base text size in pt (0: matplotlib's 10)
+    spacing: str = "Normal"     # room between subplots (SPACINGS)
+    avoid_overlaps: bool = True  # textfit.fix while drawing
 
     def colormap(self):
         cmap = matplotlib.colormaps[self.cmap]
@@ -216,16 +258,6 @@ def _plot_lines(ax, name, value, x, style, opts, color=None, ls=None, suffix="")
             add_line(ax, xs, f(col), label=prefix + lab, **kw)
 
 
-# ------------------------------------------------------- aggregate over files ---
-AGGREGATE_LABELS = {"mean": "mean", "mean_std": "mean \u00b1 std", "median": "median",
-                    "minmax": "mean, min\u2013max", "sum": "sum", "mean_by_f": "mean"}
-
-
-def _value_norm(fvals):
-    lo, hi = min(fvals), max(fvals)
-    return Normalize(lo, hi if hi > lo else lo + 1)
-
-
 def column_x(variables: list[Variable], col: int) -> Variable | None:
     """The X variable of a column (a column without its own X uses the first X)."""
     first_x = next((v for v in variables if v.role == "x"), None)
@@ -243,212 +275,184 @@ def xs_for(results: Results, xvar: Variable | None) -> list:
     return out
 
 
-def aggregate_key(var: Variable, xvar: Variable | None, fvar: Variable | None, opts: PlotOptions) -> tuple:
-    """Identifies an aggregate within one set of results (for prepared curves)."""
-    return (var.name, var.display, xvar.name if xvar is not None else None,
-            fvar.name if fvar is not None and var.display == "mean_by_f" else None,
-            AGG_GRID_MODES.get(opts.agg_grid, "first"), opts.complex_mode)
+def heat_value(var: Variable, results: Results):
+    """(the 2-D array a variable shows as a heatmap, note) - or (None, None).
+
+    A heatmap is drawn for ONE 2-D array: the same for all files (fstack(y), any
+    computation over files) or the value of the only file. Groups (fstack(y, by=...))
+    give one array per group: the first is shown (split the subplot by the group)."""
+    if not results:
+        return None, None
+    v = _shared_value(var.name, results)
+    note = None
+    if v is None:
+        if len(results) == 1:
+            v = results[0][1].get(var.name)
+        else:
+            distinct = _distinct(var.name, results)
+            if distinct is not None:
+                first = results[distinct[0][0]][1].get(var.name)
+                if _is_map(first):
+                    v = first
+                    note = (f"{var.name}: {len(distinct)} different 2-D arrays (groups) - showing the first; "
+                            "Files → Split by shows each")
+    return (v, note) if _is_map(v) else (None, None)
 
 
-def aggregate_requests(variables: list[Variable]) -> list[tuple]:
-    """(Y variable, its X variable, file-value variable) for every aggregate in the figure."""
-    fvar = next((v for v in variables if v.role == "f"), None)
-    return [(v, column_x(variables, v.col), fvar) for v in variables
-            if v.role == "y" and v.display in AGGREGATES]
+def _is_map(v) -> bool:
+    return isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[0] > 1 and v.shape[1] > 1
 
 
-def compute_aggregate(var, results, xs, fvals, fvar, opts, accumulate_fn=None) -> tuple[list[dict], list[str]]:
-    """The curves of an aggregate (numbers only, no drawing) and error messages.
+def coordinates(name: str, results: Results, nr: int, nc: int):
+    """Positions from a variable for a heatmap of nr x nc: ("1d", array) for one value
+    per column / row, ("2d", array of nr x nc) for every point - or ("error", message).
 
-    Every curve: dict(x, y, low, high, n (files), grid (number or None), value (file value or None)).
-    accumulate_fn: e.g. a parallel replacement for heatmap_core.accumulate.
-    """
-    errors, rows, xrows, used = [], [], [], []
-    for fi, (label, values) in enumerate(results):
-        try:
-            if isinstance(xs[fi], Exception):
-                raise xs[fi]
-            y = _numeric(values.get(var.name), opts.complex_mode, for_image=True)
-            if y.ndim != 1:
-                raise ValueError(f"shape {y.shape}: only 1-D data can be aggregated over files")
-            x = xs[fi] if xs[fi] is not None else np.arange(y.size)
-            if len(x) != y.size:
-                raise ValueError(f"length {y.size} does not match X length {len(x)}")
-            rows.append(y)
-            xrows.append(x)
-            used.append(fi)
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"{var.name} [{label}]: {e}")
-    if not rows:
-        return [], errors or [f"{var.name}: no data"]
-    grid = AGG_GRID_MODES.get(opts.agg_grid, "first")
-
-    def curves(members, how, value=None):
-        groups = (heatmap_core.group_by_grid([xrows[k] for k in members]) if grid == "per_grid"
-                  else [list(range(len(members)))])
-        out = []
-        for g, idx in enumerate(groups):
-            sel = [members[i] for i in idx]
-            try:
-                x, y, low, high = heatmap_core.aggregate([xrows[k] for k in sel], [rows[k] for k in sel], how,
-                                                         "first" if grid == "per_grid" else grid,
-                                                         accumulate_fn=accumulate_fn)
-            except ValueError as e:
-                errors.append(f"{var.name}: {e}")
-                continue
-            out.append(dict(x=x, y=y, low=low, high=high, n=len(sel),
-                            grid=g + 1 if len(groups) > 1 else None, value=value))
-        return out
-
-    if var.display == "mean_by_f":
-        if fvals is None:
-            return [], errors + [f"{var.name}: 'Mean per file value' needs a File value variable"]
-        groups: dict[float, list[int]] = {}
-        for k, fi in enumerate(used):
-            groups.setdefault(fvals[fi], []).append(k)
-        return [c for value in sorted(groups) for c in curves(groups[value], "mean", value)], errors
-    return curves(list(range(len(rows))), var.display), errors
+    The same value for all files is taken as it is; values per file stand for the rows
+    (one file = one row of fstack(...)): a number per file gives one per row, arrays
+    per file give a position for every point (unless they are all the same)."""
+    shared = _shared_value(name, results)
+    if shared is not None:
+        a = np.asarray(shared)
+        if a.ndim == 2 and a.shape == (nr, nc):
+            return "2d", a.astype(float)
+        if a.ndim == 1:
+            return "1d", a.astype(float)
+        if a.ndim == 0:
+            return "error", (f"{name}: one value for all rows - give one per row, e.g. a number per file "
+                             f"or fstack(...)")
+        return "error", f"{name}: shape {a.shape} fits neither {nr} x {nc} nor one value per row / column"
+    values = []
+    for label, vals in results:
+        v = vals.get(name, KeyError(f"no variable {name!r}"))
+        if isinstance(v, Exception):
+            return "error", f"{name} [{label}]: {_err(v)}"
+        values.append(v)
+    first = np.asarray(values[0])
+    if len(values) == 1:
+        if first.ndim in (1, 2):
+            return ("1d" if first.ndim == 1 else "2d"), first.astype(float)
+        return "error", f"{name}: a single number cannot place a heatmap"
+    if all(np.ndim(v) == 0 for v in values):
+        return "1d", np.array([float(np.asarray(v).reshape(())) for v in values])
+    if first.ndim != 1 or any(np.shape(v) != first.shape for v in values):
+        return "error", f"{name}: the files' values have different shapes"
+    stack = heatmap_core.known_rows_view(values)
+    if stack is None:
+        stack = np.vstack(values)
+    if bool(np.all(stack == stack[0])):  # every file the same (e.g. one frequency axis): 1-D
+        return "1d", stack[0].astype(float)
+    if len(values) != nr or first.size != nc:
+        return "error", (f"{name}: differs between files, but the heatmap has {nr} rows of {nc} "
+                         f"(not one row of {first.size} per file)")
+    return "2d", stack.astype(float)
 
 
-def _plot_aggregate(ax, var, vi, curves, fvals, fvar, opts, style) -> None:
-    """Draw the curves of compute_aggregate()."""
-    kw = {k: v for k, v in style.items() if k != "ls"}
-    ls = style.get("ls", "-")
-    if ls != "none":
-        ls = LINESTYLES[vi % len(LINESTYLES)] if vi else "-"
-    what = AGGREGATE_LABELS[var.display]
-    if var.display == "mean_by_f":
-        norm, cmap = _value_norm(fvals), opts.colormap()
-        for c in curves:
-            add_line(ax, c["x"], c["y"], color=cmap(norm(c["value"])), ls=ls, **kw,
-                     label=f"{var.name}, {fvar.name} = {c['value']:.4g} ({c['n']})"
-                           + (f", x grid {c['grid']}" if c["grid"] else ""))
-        return
-    for c in curves:
-        color = f"C{(c['grid'] - 1) % 10}" if c["grid"] else f"C{vi % 10}"
-        line = add_line(ax, c["x"], c["y"], color=color, ls=ls, **kw,
-                        label=f"{var.name} ({what} of {c['n']} file{'s' * (c['n'] != 1)}"
-                              + (f", x grid {c['grid']}" if c["grid"] else "") + ")")
-        if c["low"] is not None:
-            bx, blow, bhigh = _reduced_band(c["x"], c["low"], c["high"])
-            ax.fill_between(bx, blow, bhigh, color=line.get_color(), alpha=0.25, linewidth=0)
+def _reduce_mesh(Z, X, Y, max_rows: int = 1500, max_cols: int = 2000):
+    """Block means: a mesh with millions of cells is drawn coarser (the screen cannot show more)."""
+    nr, nc = Z.shape
+    fr, fc = -(-nr // max_rows), -(-nc // max_cols)
+    if fr == 1 and fc == 1:
+        return Z, X, Y
+    r, c = (nr // fr) * fr, (nc // fc) * fc
 
-
-def _reduced_band(x, low, high):
-    """A band (fill_between) with at most ~2*BINS points: per bin the lowest low and highest high."""
-    xm = _monotonic_x(x)
-    if xm is None or len(xm) <= MIN_POINTS:
-        return x, low, high
-    xr, lo = reduce_rows(xm, np.asarray(low, dtype=float))
-    _, hi = reduce_rows(xm, np.asarray(high, dtype=float))
+    def blocks(a):
+        return a[:r, :c].reshape(r // fr, fr, c // fc, fc)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        lo2 = np.fmin(lo[0::2], lo[1::2])
-        hi2 = np.fmax(hi[0::2], hi[1::2])
-    return np.repeat((xr[0::2] + xr[1::2]) / 2, 1), lo2, hi2
+        return (np.nanmean(blocks(Z), axis=(1, 3)), blocks(X).mean(axis=(1, 3)), blocks(Y).mean(axis=(1, 3)))
 
 
-# ----------------------------------------------------------------- heatmap ---
-def _plot_heatmap(fig, ax, var, results, xs, fvar, opts) -> list[str]:
-    shared = _shared_value(var.name, results)
-    if shared is not None:  # e.g. fstack(y): one 2-D array for all files - drawn as it is
-        k = next((i for i, x in enumerate(xs) if not isinstance(x, Exception)), 0)
-        results, xs = [("all files", results[k][1])], [xs[k]]
+def _colorbar_beside(fig, ax, mappable, label, extra_axes=()):
+    """A colour bar right of ax; in a nested layout in a slot of its own (matplotlib's
+    constrained layout misplaces fig.colorbar(ax=...) there)."""
+    cax = getattr(ax, "_npyviewer_cax", None)
+    spec = ax.get_subplotspec()
+    if cax is None and not extra_axes and spec is not None and isinstance(spec.get_gridspec(), GridSpecFromSubplotSpec):
+        sub = spec.subgridspec(1, 2, width_ratios=[20, 1], wspace=0.02)
+        ax.set_subplotspec(sub[0, 0])
+        cax = ax._npyviewer_cax = fig.add_subplot(sub[0, 1])
+    if cax is not None:
+        return fig.colorbar(mappable, cax=cax, label=label)
+    return fig.colorbar(mappable, ax=[ax, *extra_axes] if extra_axes else ax, label=label)
+
+
+def _plot_heatmap(fig, ax, var, results, xvar, opts) -> list[str]:
+    """One 2-D array (heat_value) as a heatmap. x: the subplot's X - one value per column,
+    or a position for every point; y: var.heat_y likewise (empty: the row number).
+    1-D positions on both axes: rows as strips (Heatmap rows / Same y options); any
+    2-D positions: every point at its own place (pcolormesh)."""
+    Z, note = heat_value(var, results)
+    errors = [note] if note else []
+    if Z is None:
+        return [f"{var.name}: no 2-D value to draw as a heatmap"]
+    Z = _numeric(Z, opts.complex_mode, for_image=True).astype(float, copy=False)
+    nr, nc = Z.shape
+    if xvar is None:
+        xk, X, xlabel = "1d", np.arange(nc, dtype=float), "column"
     else:
-        distinct = _distinct(var.name, results)
-        if distinct is not None:  # groups (fmean(..., by=...)): one row per group
-            results = [results[k] for k, _ in distinct]
-            xs = [xs[k] for k, _ in distinct]
-    errors, rows, per_file = [], [], defaultdict(int)
-    for fi, (label, values) in enumerate(results):
-        try:
-            if isinstance(xs[fi], Exception):
-                raise xs[fi]
-            x = xs[fi]
-            y = _numeric(values.get(var.name), opts.complex_mode, for_image=True)
-            if y.ndim == 1:
-                file_rows = [y]
-            elif y.ndim == 2:
-                if x is not None and y.shape[1] != len(x) and y.shape[0] == len(x):
-                    y = y.T
-                file_rows = list(y)
+        xk, X = coordinates(xvar.name, results, nr, nc)
+        xlabel = xvar.name
+        if xk == "1d" and len(X) != nc:
+            if len(X) == nr:  # the X fits the other axis: transposed
+                Z, (nr, nc) = Z.T, (nc, nr)
             else:
-                raise ValueError(f"shape {y.shape}: need 1-D (one row per file) or 2-D")
-            for r in file_rows:
-                xr = x if x is not None else np.arange(r.size)
-                if len(xr) != r.size:
-                    raise ValueError(f"length {r.size} does not match X length {len(xr)}")
-                rows.append((fi, np.asarray(xr, dtype=float), r.astype(float)))
-                per_file[fi] += 1
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"{var.name} [{label}]: {e}" if len(results) > 1 else f"{var.name}: {e}")
-    if not rows:
-        return errors or [f"{var.name}: no data"]
-
-    # ---- y axis: a value per file (real positions), file names or file numbers
-    one_per_file = all(n == 1 for n in per_file.values())
-    source = var.heat_y or (fvar.name if fvar is not None else ":name")
-    centers, value_axis = None, False
-    if not source.startswith(":"):
-        if not one_per_file:
-            errors.append(f"{var.name}: y axis '{source}' needs exactly one row per file "
-                          "(some files give 2-D data) - using row numbers")
-        else:
-            vals, err = _scalar_per_file(source, results)
-            if err:
-                errors.append(f"heatmap y axis {err} - using file names")
-                source = ":name"
-            else:
-                centers = np.array([vals[fi] for fi, _, _ in rows])
-                value_axis = True
-                ylabel = source
-    if centers is None:
-        centers = np.arange(len(rows), dtype=float)
-        ylabel = ("file #" if source == ":index" else "file") if one_per_file else "row"
-
-    log = opts.logy and value_axis and bool(np.all(centers > 0))
-    equal = opts.heat_rows == "Equal height" and value_axis
-    duplicates = HEAT_DUPLICATE_MODES.get(opts.heat_duplicates, "split")
-
+                xk, X = "error", f"{xvar.name}: {len(X)} values for {nc} columns"
+        if xk == "error":
+            errors.append(f"x: {X} - using column numbers")
+            xk, X, xlabel = "1d", np.arange(nc, dtype=float), "column"
+    source = var.heat_y if var.heat_y and not var.heat_y.startswith(":") else ""
+    if source:
+        yk, Y = coordinates(source, results, nr, nc)
+        if yk == "1d" and len(Y) != nr:
+            yk, Y = "error", f"{source}: {len(Y)} values for {nr} rows"
+        if yk == "error":
+            errors.append(f"y: {Y} - using row numbers")
+            source = ""
+    if not source:
+        yk, Y = "1d", np.arange(nr, dtype=float)
+    ylabel = source or "row"
     cmap = opts.colormap()
-    vmin, vmax = _limits(np.concatenate([r for _, _, r in rows]), opts.robust, opts.log_color)
+    vmin, vmax = _limits(Z, opts.robust, opts.log_color)
     norm = LogNorm(vmin, vmax) if opts.log_color else Normalize(vmin, vmax)
-    mesh = heatmap_core.heatmap(ax, [x for _, x, _ in rows], [r for _, _, r in rows], centers,
-                                equal_height=equal, log=log, duplicates=duplicates,
-                                cmap=cmap, norm=norm)
+    log_y = opts.logy and bool(source) and bool(np.all(np.asarray(Y) > 0))
+    if xk == "1d" and yk == "1d":
+        rows = list(Z)
+        mesh = heatmap_core.heatmap(ax, [X] * nr, rows, Y, equal_height=opts.heat_rows == "Equal height" and bool(source),
+                                    log=log_y, duplicates=HEAT_DUPLICATE_MODES.get(opts.heat_duplicates, "split"),
+                                    cmap=cmap, norm=norm)
+    else:
+        Xb = np.broadcast_to(X, Z.shape) if xk == "1d" else X
+        Yb = np.broadcast_to(np.asarray(Y)[:, None], Z.shape) if yk == "1d" else Y
+        if not (np.isfinite(Xb).all() and np.isfinite(Yb).all()):
+            return errors + [f"{var.name}: x / y positions contain NaN or inf"]
+        Zr, Xr, Yr = _reduce_mesh(Z, np.asarray(Xb, dtype=float), np.asarray(Yb, dtype=float))
+        mesh = ax.pcolormesh(Xr, Yr, Zr, shading="nearest", cmap=cmap, norm=norm, rasterized=True)
+        if log_y:
+            ax.set_yscale("log")
     proj = getattr(ax, "_npyviewer_proj", None)
     if proj is not None and var.display == "heatmap_proj":
-        errors += _plot_projections(proj, var, rows, centers, opts)
-        fig.colorbar(mesh, ax=[ax, proj[1]], label=var.name)
+        errors += _plot_projections(proj, var, Z, X, Y, opts)
+        _colorbar_beside(fig, ax, mesh, var.name, extra_axes=(proj[1],))
     else:
-        cax = getattr(ax, "_npyviewer_cax", None)
-        if cax is not None:  # its own slot next to the heatmap (works in nested layouts)
-            fig.colorbar(mesh, cax=cax, label=var.name)
-        else:
-            fig.colorbar(mesh, ax=ax, label=var.name)
+        _colorbar_beside(fig, ax, mesh, var.name)
     ax.set_ylabel(ylabel)
-    if ylabel == "file" and len(rows) <= 30:
-        ax.set_yticks(centers, [results[fi][0] for fi, _, _ in rows], fontsize="x-small")
     return errors
 
 
-def _plot_projections(proj, var, rows, centers, opts) -> list[str]:
+def _plot_projections(proj, var, Z, X, Y, opts) -> list[str]:
     """Above the heatmap: the mean over its rows along x; to its right: the mean of
     every row (at the row's y position)."""
     top, right = proj
     try:
-        x0 = rows[0][1]
-        if all(x is x0 or (x.shape == x0.shape and np.array_equal(x, x0)) for _, x, _ in rows):
-            stack = heatmap_core.stack_rows([r for _, _, r in rows])
-        else:  # different x grids: on the first one
-            stack = np.vstack([heatmap_core.resample(x0, x, r) for _, x, r in rows])
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            along_x = np.nanmean(stack, axis=0)
-            per_row = np.nanmean(stack, axis=1)
-        add_line(top, x0, along_x, color="C0", lw=1.2)
-        order = np.argsort(centers, kind="stable")
-        right.plot(per_row[order], np.asarray(centers)[order], color="C0", lw=1.2, marker="." if len(order) < 60 else "")
+            along_x = np.nanmean(Z, axis=0)
+            per_row = np.nanmean(Z, axis=1)
+            x0 = X if np.ndim(X) == 1 else np.nanmean(X, axis=0)
+            y0 = np.asarray(Y) if np.ndim(Y) == 1 else np.nanmean(Y, axis=1)
+        add_line(top, np.asarray(x0, dtype=float), along_x, color="C0", lw=1.2)
+        order = np.argsort(y0, kind="stable")
+        right.plot(per_row[order], y0[order], color="C0", lw=1.2, marker="." if len(order) < 60 else "")
         top.set_ylabel("mean", fontsize="small")
         right.set_xlabel("mean", fontsize="small")
         for a in (top, right):
@@ -562,12 +566,6 @@ def _new_axes(fig, slot, members):
         right.tick_params(labelleft=False)
         ax._npyviewer_proj = (top, right)
         return ax
-    if any(v.display == "heatmap" for v in members) and isinstance(slot.get_gridspec(), GridSpecFromSubplotSpec):
-        # nested slot: colour bar in a slot of its own (matplotlib misplaces fig.colorbar(ax=...) there)
-        sub = slot.subgridspec(1, 2, width_ratios=[20, 1], wspace=0.02)
-        ax = fig.add_subplot(sub[0, 0])
-        ax._npyviewer_cax = fig.add_subplot(sub[0, 1])
-        return ax
     return fig.add_subplot(slot)
 
 
@@ -578,7 +576,7 @@ def _subset(ctx, idx: list[int]):
     sub.nfiles = len(idx)
     sub.colors = [ctx.colors[i] for i in idx]
     sub.fvals = [ctx.fvals[i] for i in idx] if ctx.fvals is not None else None
-    sub.prepared = None  # prepared aggregates are over all files
+    sub.is_subset = True
     return sub
 
 
@@ -608,13 +606,16 @@ def _counted(errors: list[str]) -> list[str]:
 
 def split_groups(name: str, results: Results) -> tuple[list[tuple[str, list[int]]], list[str]]:
     """[(panel title, file indices)] for the groups of files with the same value of
-    variable `name` (sorted by value), and errors."""
+    variable `name` (sorted by value), and errors. Files whose value is None are left
+    out - that is how groups are chosen: run = folder if folder in ("a", "b") else None."""
     from . import fileagg
     keys, values, errors = [], [], []
     for k, (label, vals) in enumerate(results):
         v = vals.get(name, KeyError(f"no variable {name!r}"))
         if isinstance(v, Exception):
             errors.append(f"split by {name}: {v}")
+            continue
+        if v is None:
             continue
         keys.append(k)
         values.append(v)
@@ -649,6 +650,10 @@ def _draw_members(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
     return heat_all, lines_all, errors
 
 
+def _has_heatmap(members, results) -> bool:
+    return any(heat_value(v, results)[0] is not None for v in members)
+
+
 def _make_cell(fig, slot, members, ctx):
     """Axes of one subplot: [(axes, file indices or None, panel title or None)].
     With `split` set on a member: one panel per group, in a small grid inside the
@@ -667,13 +672,15 @@ def _make_cell(fig, slot, members, ctx):
     nrows = int(np.ceil(n / ncols))
     sub = slot.subgridspec(nrows, ncols)
     panels = []
+    # a heatmap's y is a position (e.g. each group's own temperatures), not a value to compare
+    share_y = ctx.opts.split_share_y and not _has_heatmap(members, ctx.results)
     for k, (title, idx) in enumerate(groups):
         ax = _new_axes(fig, sub[k // ncols, k % ncols], members)
         share_x = getattr(ctx.opts, "split_share_x", False)
         if panels:
             if share_x:
                 ax.sharex(panels[0][0])
-            if ctx.opts.split_share_y:
+            if share_y:
                 ax.sharey(panels[0][0])
                 if k % ncols:
                     ax.tick_params(labelleft=False)
@@ -681,8 +688,8 @@ def _make_cell(fig, slot, members, ctx):
             ax.tick_params(labelbottom=False)
         ax._npyviewer_bottom = k + ncols >= n or not share_x
         ax._npyviewer_panel = True
-        ax._npyviewer_inner = bool(k % ncols) and ctx.opts.split_share_y  # y label only at the left
-        ax._npyviewer_not_last = (k % ncols != ncols - 1) and k != n - 1 and ctx.opts.split_share_y
+        ax._npyviewer_inner = bool(k % ncols) and share_y  # y label only at the left
+        ax._npyviewer_not_last = (k % ncols != ncols - 1) and k != n - 1 and share_y
         panels.append((ax, idx, title))
     if errors:
         panels[0][0]._npyviewer_split_errors = list(dict.fromkeys(errors))
@@ -697,32 +704,21 @@ def _draw_core(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
     results, nfiles, opts, style = ctx.results, ctx.nfiles, ctx.opts, ctx.style
     fvar, fvals, colors = ctx.fvar, ctx.fvals, ctx.colors
     errors: list[str] = []
-    heat = [v for v in members if v.display in HEATMAPS]
-    lines = [v for v in members if v.display not in HEATMAPS]  # per file or aggregated
+    heat = [v for v in members if heat_value(v, results)[0] is not None]
+    lines = [v for v in members if v not in heat]
     if heat:
-        errors += _plot_heatmap(fig, ax, heat[0], results, xs, fvar, opts)
+        errors += _plot_heatmap(fig, ax, heat[0], results, xvar, opts)
         errors += [f"{v.name}: only one heatmap per subplot" for v in heat[1:]]
     for k, var in enumerate(lines):
         vi = vi0 + k
-        if var.display in AGGREGATES:
-            key = aggregate_key(var, xvar, fvar, opts)
-            if ctx.prepared is not None and key in ctx.prepared:
-                curves, agg_errors = ctx.prepared[key]
-            else:
-                curves, agg_errors = compute_aggregate(var, results, xs, fvals, fvar, opts)
-            errors += agg_errors
-            if curves:
-                _plot_aggregate(ax, var, vi, curves, fvals, fvar, opts, style)
-            if var.display == "mean_by_f" and fvals is not None:
-                ctx.value_axes.append(ax)
-            continue
         shared = _shared_value(var.name, results)
         if shared is not None:  # e.g. fmean(y): the same for every file -> drawn once
             fi = next((i for i in range(nfiles) if not isinstance(xs[i], Exception)), 0)
             try:
                 if isinstance(xs[fi], Exception):
                     raise xs[fi]
-                _plot_lines(ax, f"{var.name} (all files)", shared, xs[fi], style, opts,
+                which = "(these files)" if getattr(ctx, "is_subset", False) else "(all files)"
+                _plot_lines(ax, f"{var.name} {which}", shared, xs[fi], style, opts,
                             color=f"C{vi % 10}", ls="-")
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{var.name}: {e}")
@@ -774,9 +770,9 @@ def _finish_axes(ax, heat, lines, errors, opts, logy: bool, extra_handles=()):
     for other in extra_handles:  # the second y axis' lines in the same legend
         h, lab = other.get_legend_handles_labels()
         handles, labels = handles + h, labels + lab
-    has_aggregate = any(v.display in AGGREGATES for v in lines)
     max_entries = 4 if getattr(ax, "_npyviewer_panel", False) else MAX_LEGEND_ENTRIES  # small split panels
-    if opts.legend and (1 < len(handles) or has_aggregate) and 0 < len(handles) <= max_entries:
+    has_shared = any(lab.endswith(("(all files)", "(these files)")) for lab in labels)
+    if opts.legend and (1 < len(handles) or has_shared) and 0 < len(handles) <= max_entries:
         # loc="best" tests every data point against every legend position: with large
         # data that alone takes seconds, so use a fixed corner there
         points = sum(len(line.get_xdata()) for line in ax.lines)
@@ -791,28 +787,20 @@ def _colorbars(fig, ctx) -> None:
     cax = getattr(ctx, "cbar_cax", None)  # free layout: a column of its own at the right
     if ctx.color_map is not None and per_file:
         norm, cmap = ctx.color_map
-        axes = per_file + [a for a in ctx.value_axes if a not in per_file] if ctx.fvals is not None else per_file
+        axes = per_file
         label = ctx.fvar.name if ctx.fvals is not None else "file #"
         if cax is not None:
             fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax, label=label)
             cax = None
         else:
             fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=axes, label=label, shrink=0.9)
-    elif ctx.value_axes:
-        sm = ScalarMappable(norm=_value_norm(ctx.fvals), cmap=ctx.opts.colormap())
-        if cax is not None:
-            fig.colorbar(sm, cax=cax, label=ctx.fvar.name)
-            cax = None
-        else:
-            fig.colorbar(sm, ax=ctx.value_axes, label=ctx.fvar.name, shrink=0.9)
     if cax is not None:  # not needed after all
         fig.delaxes(cax)
 
 
 def render(fig: Figure, variables: list[Variable], results: Results, opts: PlotOptions,
            prepared: dict | None = None, cancelled=None, layers: bool = False) -> None:
-    """Draw the figure. prepared: {aggregate_key: (curves, errors)} computed beforehand
-    (e.g. in the background); aggregates missing there are computed here.
+    """Draw the figure. prepared: unused (kept for callers).
     cancelled(): optional; when it returns True, RenderCancelled is raised.
     layers: very many lines may become drawing.LinesLayer images that helper
     processes draw (the caller - the figure view - must then keep them updated).
@@ -833,7 +821,7 @@ def render(fig: Figure, variables: list[Variable], results: Results, opts: PlotO
     colors, color_map = _file_colors(nfiles, opts, fvals)
     ctx = _Ctx(results=results, nfiles=nfiles, opts=opts, style=STYLES[opts.style], fvar=fvar, fvals=fvals,
                colors=colors, color_map=color_map, prepared=prepared, cancelled=cancelled, layers=layers,
-               value_axes=[], per_file_axes=[])
+               per_file_axes=[])
     notes = [f_error] if f_error else []
     if layout.is_active(getattr(opts, "layout", None)):
         try:
@@ -848,6 +836,7 @@ def render(fig: Figure, variables: list[Variable], results: Results, opts: PlotO
     _colorbars(fig, ctx)
     if notes:
         fig.suptitle("\n".join(notes), color="C3", fontsize="small")
+    apply_text_and_spacing(fig, opts)
 
 
 def _render_grid(fig, variables, ys, ctx) -> None:
@@ -919,7 +908,8 @@ def _render_layout(fig, variables, ys, ctx) -> None:
     groups, rep_errors = {}, []
     for block, r in reps.items():
         groups[block], errs = split_groups(r["by"], ctx.results)
-        rep_errors += [f"{block} repeated per {r['by']}: {e}" for e in errs]
+        what = "the layout" if block == layout.ALL else block
+        rep_errors += [f"{what} repeated per {r['by']}: {e}" for e in errs]
     counts = {b: (len(groups[b]), r["arrange"], r["ncols"]) for b, r in reps.items()}
     inst = layout.instances(fig, spec, counts, colorbar=ctx.color_map is not None or ctx.fvals is not None)
     if None in inst:
@@ -931,6 +921,8 @@ def _render_layout(fig, variables, ys, ctx) -> None:
     cells = []  # (name, instance, panels, context, label): all axes first, then sharing, then drawing
     for name in names:
         members = [v for v in ys if where[v.name] == name]
+        if not members:
+            continue  # a subplot nothing is put into: its space stays empty
         for slot, ins, top in inst.get(name, []):
             c, label = ctx, None
             if ins is not None:
@@ -942,19 +934,25 @@ def _render_layout(fig, variables, ys, ctx) -> None:
                 for pax, _, _ in panels:
                     pax._npyviewer_panel = True  # small: legends only with few entries
             cells.append((name, ins, panels, c, label))
+    labelled = {ins for _, ins, _, _, label in cells if label}
+    for k, (name, ins, panels, c, label) in enumerate(cells):  # a copy whose top subplots are empty
+        if ins is not None and ins not in labelled:
+            cells[k] = (name, ins, panels, c, groups[ins[0]][ins[1]][0])
+            labelled.add(ins)
     if not cells:
         raise layout.LayoutError("nothing to draw" + (f" ({rep_errors[0]})" if rep_errors else ""))
     if rep_errors:
         first = cells[0][2][0][0]
         first._npyviewer_split_errors = getattr(first, "_npyviewer_split_errors", []) + rep_errors
     ctx.all_axes = [pax for _, _, panels, _, _ in cells for pax, _, _ in panels]
+    heat_cells = {name for name in names if _has_heatmap([v for v in ys if where[v.name] == name], ctx.results)}
     for key in ("sharex", "sharey"):
         share: dict = {}
         for name, ins, panels, _, _ in cells:
             group = str(props.get(name, {}).get(key, "") or "").strip()
             if group:  # within one copy of a repeated block
                 share.setdefault((group, ins), []).append(panels[0][0])
-            elif ins is not None and key == "sharey" and opts.split_share_y:
+            elif ins is not None and key == "sharey" and opts.split_share_y and name not in heat_cells:
                 share.setdefault(("__copies", name), []).append(panels[0][0])  # the same subplot in every copy
             elif ins is not None and key == "sharex" and opts.split_share_x:
                 share.setdefault(("__copies", name), []).append(panels[0][0])
@@ -1033,3 +1031,17 @@ def _draw_layout_panel(fig, ax, name, p, members, left, right, xvar, xs, ctx, op
         ax.set_ylim(ymin, ymax)
     if p.get("equal"):
         ax.set_aspect("equal", adjustable="datalim")
+    for axis_name in ("x", "y"):  # tick settings of this subplot (textfit leaves them alone)
+        n = layout.number(p.get(f"{axis_name}ticks"))
+        if n is not None and n >= 1:
+            from matplotlib.ticker import MaxNLocator
+            (ax.xaxis if axis_name == "x" else ax.yaxis).set_major_locator(MaxNLocator(nbins=max(1, int(n) - 1)))
+            setattr(ax, f"_npyviewer_user_{axis_name}ticks", True)
+    rot = layout.number(p.get("xrot"))
+    if rot is not None:
+        ax.tick_params(axis="x", labelrotation=rot)
+        if rot % 180:
+            for lab in ax.get_xticklabels():
+                lab.set_ha("right")
+        ax._npyviewer_user_xticks = True
+    ax._npyviewer_name = name

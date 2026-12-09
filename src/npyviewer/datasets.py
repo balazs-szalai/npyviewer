@@ -52,13 +52,35 @@ def numpy_files_in(folder, recursive: bool = False) -> list[Path]:
     """
     folder = Path(folder)
     if not recursive:
-        files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in NUMPY_SUFFIXES]
+        # scandir: the file type comes with the listing (no extra round trip per file on sshfs / rclone mounts)
+        with os.scandir(folder) as it:
+            files = [Path(e.path) for e in it
+                     if e.name.lower().endswith(NUMPY_SUFFIXES) and e.is_file()]
         return sorted(files, key=natural_key)
     found = []
     for root, dirs, names in os.walk(folder):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
-        found += [Path(root) / n for n in names if Path(n).suffix.lower() in NUMPY_SUFFIXES]
+        found += [Path(root) / n for n in names if n.lower().endswith(NUMPY_SUFFIXES)]
     return sorted(found, key=lambda p: [_natural(part) for part in p.relative_to(folder).parts])
+
+
+def scan_folders(folders, progress=None, cancelled=None) -> list[Path]:
+    """All .npy / .npz files in the folders and their subfolders, in one walk per folder
+    (listing a remote mount is slow: every folder is read once). progress(found, folder)
+    is called now and then; cancelled() -> True stops (what was found so far is returned)."""
+    found = []
+    for folder in folders:
+        folder = Path(folder)
+        part = []
+        for root, dirs, names in os.walk(folder):
+            if cancelled is not None and cancelled():
+                break
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+            part += [Path(root) / n for n in names if n.lower().endswith(NUMPY_SUFFIXES)]
+            if progress is not None:
+                progress(len(found) + len(part), root)
+        found += sorted(part, key=lambda p: [_natural(x) for x in p.relative_to(folder).parts])
+    return found
 
 
 def unique_labels(paths: list[Path]) -> list[str]:

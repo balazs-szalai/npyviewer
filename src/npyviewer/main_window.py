@@ -19,8 +19,6 @@ from .export import export_script
 from .figures import FigureStore, describe, same_figure, snapshot, variables_of
 from .loader import load_many
 from .evaluation import Cancelled, Evaluator
-from .render import aggregate_key, aggregate_requests, compute_aggregate, xs_for
-from .render import _file_values as file_values
 from .plotspec import evaluate_all, from_json, to_json
 from .settings import Settings
 from .settings_dialog import SettingsDialog
@@ -54,8 +52,6 @@ class MainWindow(QMainWindow):
         self._poll.timeout.connect(self._poll_job)
         self._job_applied = True
         self._agg_task = None        # background averaging, see _start_figure_phase
-        self._agg_cache: dict = {}   # averaged curves, see _start_figure_phase
-        self._agg_previous: set = set()
         self._last_compute_note = ""
         self.datasets: list[Dataset] = []
         self.current: Dataset | None = None  # file of the item selected in the tree
@@ -286,12 +282,12 @@ class MainWindow(QMainWindow):
     def _files_from_folders(self, folders: list[Path]) -> list[Path]:
         """The .npy / .npz files of the folders; asks once whether to include subfolders."""
         folders = sorted(dict.fromkeys(Path(f) for f in folders), key=lambda f: [natural_key(Path(x)) for x in f.parts])
-        direct, everything = [], []
-        for folder in folders:
-            direct += numpy_files_in(folder)
-            everything += numpy_files_in(folder, recursive=True)
-        direct = list(dict.fromkeys(direct))
+        everything = self._scan_in_background(folders)
+        if everything is None:
+            return []
         everything = list(dict.fromkeys(everything))  # nested selections give duplicates
+        top = set(folders)
+        direct = [p for p in everything if p.parent in top]
         nested = len(everything) - len(direct)
         if nested == 0:
             if not direct:
@@ -301,6 +297,46 @@ class MainWindow(QMainWindow):
         subfolders = len({p.parent for p in everything} - set(folders))
         choice = self._ask_subfolders(folders, len(direct), nested, subfolders)
         return {"direct": direct, "all": everything}.get(choice, [])
+
+    def _scan_in_background(self, folders: list[Path]) -> list[Path] | None:
+        """List the folders in a thread (slow on sshfs / rclone mounts) with a progress
+        dialog; the window stays responsive. None if cancelled."""
+        from .datasets import scan_folders
+        state = {"found": 0, "where": "", "cancel": False, "result": None, "error": None,
+                 "done": threading.Event()}
+
+        def run():
+            try:
+                state["result"] = scan_folders(folders, progress=lambda n, w: state.update(found=n, where=w),
+                                               cancelled=lambda: state["cancel"])
+            except Exception as e:  # noqa: BLE001 - shown to the user
+                state["error"] = e
+            finally:
+                state["done"].set()
+
+        threading.Thread(target=run, name="npyviewer-list", daemon=True).start()
+        if state["done"].wait(0.3):
+            pass
+        else:
+            dialog = QProgressDialog("Listing files…", "Cancel", 0, 0, self)
+            dialog.setWindowTitle("NPY Viewer")
+            dialog.setWindowModality(Qt.WindowModal)
+            dialog.setMinimumDuration(0)
+            while not state["done"].wait(0.05):
+                where = str(state["where"])
+                if len(where) > 70:
+                    where = "…" + where[-69:]
+                dialog.setLabelText(f"Listing files…  {state['found']} found\n{where}")
+                QApplication.processEvents()
+                if dialog.wasCanceled():
+                    state["cancel"] = True
+            dialog.close()
+        if state["error"] is not None:
+            QMessageBox.warning(self, "Could not list the folder", str(state["error"]))
+            return None
+        if state["cancel"]:
+            return None
+        return state["result"] or []
 
     def _ask_subfolders(self, folders: list[Path], n_direct: int, n_nested: int, n_subfolders: int) -> str | None:
         """'direct', 'all' or None (cancel)."""
@@ -604,8 +640,7 @@ class MainWindow(QMainWindow):
     def _update_figure(self, redraw: bool = True) -> None:
         """Recompute what changed (in the background, in parallel) and update the figure.
 
-        Two phases, both cached: 1) the variables of every file (evaluation.py),
-        2) the curves averaged over files (render.compute_aggregate); then drawing.
+        The variables of every file are computed (evaluation.py, cached), then drawn.
         """
         variables = list(self.plot_setup.vars)
         if redraw and self.settings.remember_plot:
@@ -724,72 +759,15 @@ class MainWindow(QMainWindow):
         if self._want_redraw:
             self._start_figure_phase(job, included, all_results)
 
-    # ------------------------------------------------- phase 2: averages
+    # ------------------------------------------------- drawing
     def _start_figure_phase(self, job, included, all_results) -> None:
-        """Averaged curves the figure needs: from the cache, or computed in the background."""
-        opts = self.detail.figure.options()
-        sig_of = dict(zip((v.name for v in job.public_variables), job.public_sigs))
-        files = tuple(id(d) for d in included)
-        plan = []  # (cache key, key within these results, var, xvar, fvar)
-        for var, xvar, fvar in aggregate_requests(job.public_variables):
-            name_key = aggregate_key(var, xvar, fvar, opts)
-            uses_f = fvar is not None and var.display == "mean_by_f"
-            key = (name_key, sig_of.get(var.name), sig_of.get(xvar.name) if xvar is not None else None,
-                   sig_of.get(fvar.name) if uses_f else None, files)
-            plan.append((key, name_key, var, xvar, fvar))
-        missing = [p for p in plan if p[0] not in self._agg_cache]
-        task = {"plan": plan, "variables": job.public_variables, "results": all_results, "done": threading.Event(),
-                "counter": [0, 0.0], "total": len(included) * len(missing), "cancel": False,
-                "computed": {}, "error": None, "started": time.perf_counter()}
-        if not missing:
-            task["done"].set()
-            self._finish_figure_phase(task)
-            return
-        fvar = next((v for v in job.public_variables if v.role == "f"), None)
-
-        def work():
-            try:
-                fvals, _ = file_values(fvar, all_results)
-                accumulate = self.evaluator.parallel_accumulate(task["counter"], lambda: task["cancel"])
-                for key, _, var, xvar, fv in missing:
-                    if task["cancel"]:
-                        return
-                    xs = xs_for(all_results, xvar)
-                    task["computed"][key] = compute_aggregate(var, all_results, xs, fvals, fv, opts, accumulate)
-            except Cancelled:
-                pass
-            except Exception as e:  # noqa: BLE001 - shown in the status bar
-                task["error"] = e
-            finally:
-                task["done"].set()
-
-        threading.Thread(target=work, name="npyviewer-averages", daemon=True).start()
-        if task["done"].wait(0.15):
-            self._finish_figure_phase(task)
-        else:
-            self._agg_task = task
-            self._poll.start(40)
+        """Hand the values to the figure (it draws in the background)."""
+        self._finish_figure_phase({"variables": job.public_variables, "results": all_results})
 
     def _finish_figure_phase(self, task) -> None:
-        if task["cancel"]:
-            return
-        if task["error"] is not None:
-            self.statusBar().showMessage(f"Averaging failed: {task['error']}", 10000)
-        self._agg_cache.update(task["computed"])
-        used = {p[0] for p in task["plan"]}
-        keep = used | self._agg_previous
-        self._agg_cache = {k: v for k, v in self._agg_cache.items() if k in keep}
-        self._agg_previous = used
-        prepared = {p[1]: self._agg_cache[p[0]] for p in task["plan"] if p[0] in self._agg_cache}
-        elapsed = time.perf_counter() - task["started"]
-        if task["computed"] and elapsed > 0.25:
-            files = task["total"]
-            note = (f"Averaged {files} files in {elapsed:.1f} s - on average "
-                    f"{task['counter'][1] / elapsed:.1f} of {self.evaluator.workers} threads busy")
-            self.statusBar().showMessage((self._last_compute_note + "  |  " if self._last_compute_note else "") + note, 10000)
         self._last_compute_note = ""
         self._want_redraw = False
-        self.detail.figure.set_content(task["variables"], task["results"], prepared)
+        self.detail.figure.set_content(task["variables"], task["results"])
         self._update_status()
 
     def _compute_now(self, variables, datasets) -> list[tuple[str, dict]]:
@@ -824,6 +802,7 @@ class MainWindow(QMainWindow):
             allow_pickle=any(d.pickled for d in included) or self.settings.allow_pickle,
             encoding=self.settings.encoding,
             figsize=tuple(fv.figure.get_size_inches()),
+            fixes=list(getattr(fv, "fixes", [])),
         )
         try:
             Path(path).write_text(text, encoding="utf-8")

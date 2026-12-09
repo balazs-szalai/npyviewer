@@ -52,6 +52,9 @@ def _signal_ready() -> None:
 def main(argv=None) -> int:
     argv = list(sys.argv if argv is None else argv)
     _windows_taskbar_identity()
+    # Background threads (drawing, computing) hand Python's lock to the window more often:
+    # the window reacts within ~2 ms instead of ~5 ms while they work
+    sys.setswitchinterval(0.002)
     app = QApplication.instance() or QApplication(argv)
     app.setOrganizationName("npyviewer")
     app.setApplicationName("NPY Viewer")

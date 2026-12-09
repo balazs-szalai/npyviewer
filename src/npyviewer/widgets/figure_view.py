@@ -9,18 +9,21 @@ from typing import Any
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import rasterize
+from .. import rasterize, textfit
 from ..drawing import layers_of
 
 from ..plotspec import Variable
 from .flow_layout import FlowLayout, labelled
+from .theme import error_color, is_dark, note_box_style
 from ..render import (
-    AGG_GRID_MODES, COMPLEX_MODES, FILE_COLOR_MODES, HEAT_DUPLICATE_MODES, HEAT_ROW_MODES, STYLES, PlotOptions,
-    RenderCancelled, all_colormaps, render,
+    COMPLEX_MODES, FILE_COLOR_MODES, HEAT_DUPLICATE_MODES, HEAT_ROW_MODES, PAGES, SPACINGS, STYLES, TEXT_SIZES,
+    AUTO_PAGE, PlotOptions, RenderCancelled, all_colormaps, page_size_cm, render,
 )
 
 
@@ -34,12 +37,44 @@ class _Canvas(FigureCanvasQTAgg):
         self.busy = False
         self._pending_draw = False
         self._pending_resize = False
+        self.outlines: list = []  # Bboxes (display pixels) of overlapping texts, drawn on top in red
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier and getattr(self, "zoom_request", None) is not None:
+            steps = event.angleDelta().y() / 120.0
+            if steps:
+                self.zoom_request(1.25 ** steps, event.position().toPoint())
+            event.accept()
+            return
+        super().wheelEvent(event)  # matplotlib's scroll event ...
+        event.ignore()              # ... and the scroll area scrolls
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.outlines or self.busy:
+            return
+        ratio = self.device_pixel_ratio or 1.0
+        height = self.figure.bbox.height
+        painter = QPainter(self)
+        painter.setPen(QPen(QColor(220, 30, 30), 1.6))
+        painter.setBrush(QColor(255, 60, 60, 40))
+        for b in self.outlines:
+            painter.drawRect(int(b.x0 / ratio) - 1, int((height - b.y1) / ratio) - 1,
+                             int(b.width / ratio) + 2, int(b.height / ratio) + 2)
+        painter.end()
+
+    SLOW_DRAW = 0.12  # seconds: slower redraws (zoom, pan, new line images) go to a background thread
 
     def draw(self):
         if self.busy:
             self._pending_draw = True
             return
+        if getattr(self, "background_draw", None) is not None and getattr(self, "last_draw_seconds", 0) > self.SLOW_DRAW:
+            self.background_draw()  # the window stays responsive meanwhile
+            return
+        t = time.perf_counter()
         super().draw()
+        self.last_draw_seconds = time.perf_counter() - t
 
     def draw_idle(self, *args, **kwargs):
         if self.busy:
@@ -53,9 +88,23 @@ class _Canvas(FigureCanvasQTAgg):
             return
         super().resizeEvent(event)
 
+    def draw_event_after_background(self) -> None:
+        """matplotlib's draw_event (blitting tools, line image checks) for a background drawing."""
+        from matplotlib.backend_bases import DrawEvent
+        try:
+            DrawEvent("draw_event", self, self.renderer)._process()
+        except Exception:  # noqa: BLE001
+            pass
+
     def finished_background(self, renderer, key) -> None:
         """Show the picture drawn in the background (renderer of the current size)."""
         self.busy = False
+        page = getattr(self, "_pending_page", None)
+        if page is not None:  # the page size changed meanwhile
+            self._pending_page = None
+            self.figure.set_dpi(page[0] * (self.device_pixel_ratio or 1.0))
+            self.figure.set_size_inches(page[1], page[2], forward=False)
+            self._pending_draw = True
         if renderer is not None and key == (*self.get_width_height(physical=True), self.figure.dpi):
             self.renderer, self._lastKey = renderer, key
             self.update()
@@ -68,6 +117,91 @@ class _Canvas(FigureCanvasQTAgg):
         if self._pending_draw:
             self._pending_draw = False
             super().draw_idle()
+
+
+def fit_geometry(avail_w: int, avail_h: int, inches, zoom: float, window_mode: bool, margin: int = 12):
+    """(pixels per inch, canvas width, canvas height) for a figure of `inches` shown in a
+    viewport of avail_w x avail_h (logical pixels) at `zoom` (1 = fit)."""
+    wi, hi = inches
+    if window_mode:
+        scale = 100.0
+    else:
+        scale = max(10.0, min((avail_w - 2 * margin) / wi, (avail_h - 2 * margin) / hi))
+    scale *= zoom
+    return scale, max(int(round(wi * scale)), 10), max(int(round(hi * scale)), 10)
+
+
+class _PageHolder(QWidget):
+    """The content of the figure's scroll area: holds the canvas.
+
+    Size "Window": the figure is as large as the viewport (at zoom 100 %). A page size
+    (cm) or a grown figure (Size "Auto"): that size in inches, scaled to fit, so texts and
+    spacing look as they will in the saved image. Zoom (Ctrl+wheel, the - / + buttons)
+    shows it larger or smaller - the figure keeps its size in inches, only the screen
+    pixels per inch change; the scroll bars move around in it. matplotlib's own zoom and
+    pan (inside the plots) are not affected."""
+
+    def __init__(self, canvas, scroll, parent=None):
+        super().__init__(parent)
+        self.canvas = canvas
+        self.scroll = scroll
+        canvas.setParent(self)
+        self.page_cm = None
+        self.auto_inches = None   # Size "Auto": the size the drawing grew to
+        self.zoom = 1.0
+        self.setStyleSheet("background: #3a3a3a;" if is_dark() else "background: #d8d8d8;")
+
+    def set_page(self, page_cm) -> None:
+        if page_cm != self.page_cm:
+            self.page_cm = page_cm
+            self.place()
+
+    def window_inches(self):
+        vp = self.scroll.viewport()
+        return (max(vp.width(), 50) / 100.0, max(vp.height(), 50) / 100.0)
+
+    def inches(self):
+        if self.page_cm is not None:
+            return (self.page_cm[0] / 2.54, self.page_cm[1] / 2.54)
+        if self.auto_inches is not None:
+            return tuple(self.auto_inches)
+        return self.window_inches()
+
+    def place(self) -> None:
+        fig, canvas = self.canvas.figure, self.canvas
+        vp = self.scroll.viewport()
+        aw, ah = max(vp.width(), 50), max(vp.height(), 50)
+        window_mode = self.page_cm is None and self.auto_inches is None
+        inches = self.inches()
+        scale, cw, ch = fit_geometry(aw, ah, inches, self.zoom, window_mode)
+        margin = 0 if window_mode and self.zoom == 1.0 else 12
+        self.resize(max(aw, cw + 2 * margin), max(ah, ch + 2 * margin))
+        fig._original_dpi = scale
+        ratio = canvas.device_pixel_ratio or 1.0
+        if not canvas.busy:  # (a background drawing picks the new size up when it is done)
+            fig.set_dpi(scale * ratio)
+            fig.set_size_inches(*inches, forward=False)
+        else:
+            canvas._pending_page = (scale, *inches)
+        x = margin if cw + 2 * margin > aw else (self.width() - cw) // 2
+        y = margin if ch + 2 * margin > ah else (self.height() - ch) // 2
+        canvas.setGeometry(x, y, cw, ch)
+
+
+class _Scroll(QScrollArea):
+    """The figure's scroll area: Ctrl+wheel zooms (the canvas sends those up)."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.setWidgetResizable(False)
+        self.setAlignment(Qt.AlignCenter)
+        self.setFrameShape(QScrollArea.NoFrame)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.widget() is not None:
+            self.widget().place()
 
 
 class FigureView(QWidget):
@@ -102,7 +236,7 @@ class FigureView(QWidget):
         stop.clicked.connect(self._cancel_layers)
         box.addWidget(self._layer_note)
         box.addWidget(stop)
-        self._layer_box.setStyleSheet("background: rgba(255, 255, 220, 230); border-radius: 4px;")
+        self._layer_box.setStyleSheet(note_box_style())
         self._layer_box.move(10, 10)
         self._layer_box.hide()
         self._draw_box = QWidget(self.canvas)
@@ -113,7 +247,7 @@ class FigureView(QWidget):
         stop2.clicked.connect(self.stop_drawing)
         box2.addWidget(self._draw_note)
         box2.addWidget(stop2)
-        self._draw_box.setStyleSheet("background: rgba(255, 255, 220, 230); border-radius: 4px;")
+        self._draw_box.setStyleSheet(note_box_style())
         self._draw_box.move(10, 10)
         self._draw_box.hide()
         self._stop_drawing = False
@@ -155,7 +289,8 @@ class FigureView(QWidget):
         self.split_share_y = QCheckBox("Panels share y")
         self.split_share_y.setChecked(True)
         self.split_share_y.setToolTip("Panels for groups of files (Files → Split by, or a block repeated per group\n"
-                                      "in Layout…): on: the same y range in all; off: each its own")
+                                      "in Layout…): on: the same y range in all; off: each its own.\n"
+                                      "(Not for heatmaps: their y is a position, e.g. each group's own temperatures.)")
         self.heat_rows = QComboBox()
         self.heat_rows.addItems(HEAT_ROW_MODES)
         self.heat_rows.setToolTip(
@@ -174,32 +309,85 @@ class FigureView(QWidget):
             "First file / Last file: only that one is shown (in the order of the tree)"
         )
 
-        self.agg_grid = QComboBox()
-        self.agg_grid.addItems(AGG_GRID_MODES)
-        self.agg_grid.setToolTip(
-            "How 'Mean / Median / ... of files' combine files whose x values differ:\n"
-            "x of first file: everything is interpolated onto the first file's x\n"
-            "each x grid separately: files with identical x are averaged together,\n"
-            "    every distinct x grid gives its own line\n"
-            "common x (full range): a common x over all files' ranges, as fine as the\n"
-            "    finest file; each file counts only where it has data\n"
-            "common x (overlap): the same, only where all files have data\n"
-            "x bins: no interpolation - all points of all files are averaged in x bins\n"
-            "    about one point spacing wide (good for scattered x)")
+        self.page = QComboBox()
+        self.page.addItems(PAGES)
+        self.page.setToolTip("The figure's size. Window: as large as the window. A page size: the window shows\n"
+                             "exactly that page (scaled to fit) - texts, ticks and spacing as in the saved image\n"
+                             "and the exported script.")
+        self.page_w = QDoubleSpinBox()
+        self.page_h = QDoubleSpinBox()
+        for spin, value in ((self.page_w, 16.0), (self.page_h, 10.0)):
+            spin.setRange(2.0, 200.0)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.5)
+            spin.setSuffix(" cm")
+            spin.setValue(value)
+            spin.setKeyboardTracking(False)
+        self.page_w.setToolTip("Custom width")
+        self.page_h.setToolTip("Custom height")
+        self.text_size = QComboBox()
+        self.text_size.addItems(TEXT_SIZES)
+        self.text_size.setToolTip("Base text size in pt (tick labels, labels; titles and legends scale with it)")
+        self.spacing = QComboBox()
+        self.spacing.addItems(SPACINGS)
+        self.spacing.setCurrentText("Normal")
+        self.spacing.setToolTip("Room between the subplots (and around them)")
+        self.avoid_overlaps = QCheckBox("Avoid overlaps", checked=True)
+        self.avoid_overlaps.setToolTip(
+            "While drawing: tick labels that crowd each other get a shorter number format\n"
+            "(\u00d710^n) and fewer ticks (rotated if still too wide); if texts of different subplots\n"
+            "still collide, the text is made a little smaller. Subplots with their own tick\n"
+            "settings (Layout\u2026 \u2192 X ticks / Y ticks / X rot) are left alone.")
+        self.overlap_button = QToolButton()
+        self.overlap_button.setPopupMode(QToolButton.InstantPopup)
+        self.overlap_button.setAutoRaise(True)
+        self.overlap_menu = QMenu(self.overlap_button)
+        self.overlap_button.setMenu(self.overlap_menu)
+        self.show_outlines = True
+        self.overlaps: list = []
+        self.fixes: list = []
+        self._overlap_timer = QTimer(self, singleShot=True, interval=250, timeout=self._check_overlaps)
+        zoom_box = QWidget()
+        zl = QHBoxLayout(zoom_box)
+        zl.setContentsMargins(0, 0, 0, 0)
+        zl.setSpacing(2)
+        self.zoom_label = QToolButton()
+        self.zoom_label.setAutoRaise(True)
+        self.zoom_label.setToolTip("Zoom of the view (Ctrl + mouse wheel); click: fit (100 %).\n"
+                                   "The figure keeps its size - this only looks closer. matplotlib's own zoom /\n"
+                                   "pan (toolbar) still move the data inside the plots.")
+        self.zoom_label.clicked.connect(lambda: self.set_zoom(1.0))
+        for text, factor, tip in (("\u2212", 1 / 1.25, "Zoom out (Ctrl + wheel)"), ("+", 1.25, "Zoom in (Ctrl + wheel)")):
+            b = QToolButton()
+            b.setText(text)
+            b.setAutoRaise(True)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, f=factor: self.zoom_by(f))
+            zl.addWidget(b)
+            if text != "+":
+                zl.addWidget(self.zoom_label)
+        self.zoom_box = zoom_box
+        self._set_overlap_status()
 
         self._checks = {"grid": self.grid, "legend": self.legend, "logx": self.logx,
                         "logy": self.logy, "cmap_reverse": self.cmap_reverse,
                         "robust": self.robust, "log_color": self.log_color,
                         "share_x_all": self.share_x_all, "share_y_all": self.share_y_all,
-                        "split_share_y": self.split_share_y, "split_share_x": self.split_share_x}
+                        "split_share_y": self.split_share_y, "split_share_x": self.split_share_x,
+                        "avoid_overlaps": self.avoid_overlaps}
         self._combos = {"style": self.style, "complex_mode": self.complex_mode, "cmap": self.cmap,
                         "file_colors": self.file_colors, "heat_rows": self.heat_rows,
-                        "heat_duplicates": self.heat_duplicates, "agg_grid": self.agg_grid}
+                        "heat_duplicates": self.heat_duplicates, "page": self.page,
+                        "text_size": self.text_size, "spacing": self.spacing}
+        self._spins = {"page_w": self.page_w, "page_h": self.page_h}
         self._restore_options()
         for w in self._checks.values():
             w.toggled.connect(self._on_option_changed)
         for w in self._combos.values():
             w.currentIndexChanged.connect(self._on_option_changed)
+        for w in self._spins.values():
+            w.valueChanged.connect(self._on_option_changed)
+        self._update_page_widgets()
 
         self.export_button = QPushButton("Export script…")
         self.export_button.setToolTip(
@@ -226,14 +414,24 @@ class FigureView(QWidget):
                   self.share_x_all, self.share_y_all, self.split_share_x, self.split_share_y, self.style, self.complex_mode,
                   labelled("Colormap:", self.cmap), self.cmap_reverse, self.robust, self.log_color,
                   labelled("Heatmap rows:", self.heat_rows), labelled("Same y:", self.heat_duplicates),
-                  labelled("File colours:", self.file_colors), labelled("Average on:", self.agg_grid),
+                  labelled("File colours:", self.file_colors),
+                  labelled("Size:", self.page), self.page_w, self.page_h, labelled("Text:", self.text_size),
+                  labelled("Spacing:", self.spacing), self.avoid_overlaps, self.overlap_button,
+                  labelled("View:", self.zoom_box),
                   help_button):
             flow.addWidget(w)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(options)
-        layout.addWidget(self.canvas, 1)
+        self.scroll = _Scroll(self)
+        self.holder = _PageHolder(self.canvas, self.scroll)
+        self.scroll.setWidget(self.holder)
+        self.canvas.zoom_request = self.zoom_by
+        self.canvas.background_draw = self._background_draw
+        layout.addWidget(self.scroll, 1)
+        self.holder.set_page(page_size_cm(self.options()))
+        self._show_zoom()
 
     def options(self) -> PlotOptions:
         return PlotOptions(
@@ -254,12 +452,27 @@ class FigureView(QWidget):
             share_y_all=self.share_y_all.isChecked(),
             split_share_y=self.split_share_y.isChecked(),
             split_share_x=self.split_share_x.isChecked(),
-            agg_grid=self.agg_grid.currentText(),
+            page=self.page.currentText(),
+            page_w=self.page_w.value(),
+            page_h=self.page_h.value(),
+            text_size=float(self.text_size.currentText()) if self.text_size.currentText() != "auto" else 0.0,
+            spacing=self.spacing.currentText(),
+            avoid_overlaps=self.avoid_overlaps.isChecked(),
             layout=dict(self.layout),
         )
 
     # The options are remembered between sessions.
+    def _update_page_widgets(self) -> None:
+        custom = self.page.currentText() == "Custom"
+        self.page_w.setVisible(custom)
+        self.page_h.setVisible(custom)
+        if hasattr(self, "holder"):
+            if self.page.currentText() != AUTO_PAGE:
+                self.holder.auto_inches = None
+            self.holder.set_page(page_size_cm(self.options()))
+
     def _on_option_changed(self, *_):
+        self._update_page_widgets()
         QSettings().setValue("figure/options", json.dumps(asdict(self.options())))
         if self.options_handler is not None:  # main window: averages may need recomputing
             self.options_handler()
@@ -282,8 +495,17 @@ class FigureView(QWidget):
                 continue
             if key in self._checks:
                 self._checks[key].setChecked(bool(value))
+            elif key == "text_size":
+                text = "auto" if not value else (str(int(value)) if float(value).is_integer() else str(value))
+                if self.text_size.findText(text) >= 0:
+                    self.text_size.setCurrentText(text)
             elif key in self._combos and self._combos[key].findText(str(value)) >= 0:
                 self._combos[key].setCurrentText(str(value))
+            elif key in getattr(self, "_spins", {}):
+                try:
+                    self._spins[key].setValue(float(value))
+                except (TypeError, ValueError):
+                    pass
 
     def edit_layout(self) -> None:
         from .layout_dialog import LayoutDialog
@@ -302,7 +524,7 @@ class FigureView(QWidget):
 
     def apply_options(self, saved: dict) -> None:
         """Set all options at once (e.g. from a saved figure), then redraw once."""
-        widgets = list(self._checks.values()) + list(self._combos.values())
+        widgets = list(self._checks.values()) + list(self._combos.values()) + list(self._spins.values())
         for w in widgets:
             w.blockSignals(True)
         try:
@@ -336,9 +558,15 @@ class FigureView(QWidget):
         if canvas.busy:  # still drawing the previous figure: it notices, stops, and then this one starts
             self._queued = True
             return
-        args = (self._vars, self._results, self.options(), self._prepared)
+        opts = self.options()
+        args = (self._vars, self._results, opts, self._prepared)
+        auto = opts.page == AUTO_PAGE
+        if auto and self.holder.auto_inches is not None:  # start again from the window's size
+            self.holder.auto_inches = None
+            self.holder.place()
         w, h = canvas.get_width_height(physical=True)
         key = (w, h, self.figure.dpi)
+        start_inches = tuple(self.figure.get_size_inches())
         box = {}
 
         def run():
@@ -346,8 +574,30 @@ class FigureView(QWidget):
             try:
                 render(self.figure, *args, cancelled=lambda: gen != self._render_gen or self._stop_drawing,
                        layers=self.use_layers)
-                renderer = RendererAgg(w, h, key[2])
-                self.figure.draw(renderer)
+
+                def draw(_previous):
+                    fig = self.figure
+                    r = RendererAgg(int(round(fig.bbox.width)), int(round(fig.bbox.height)), fig.dpi)
+                    t = time.perf_counter()
+                    fig.draw(r)
+                    canvas.last_draw_seconds = time.perf_counter() - t
+                    return r
+
+                def grow():
+                    wi, hi = self.figure.get_size_inches()
+                    if max(wi, hi) > 4 * max(start_inches) or max(wi, hi) * self.figure.dpi > 9000:
+                        return False
+                    self.figure.set_size_inches(wi * 1.2, hi * 1.2, forward=False)
+                    return True
+                if opts.avoid_overlaps and self._results:
+                    box["fixes"], box["overlaps"], renderer = textfit.fix(self.figure, draw,
+                                                                          grow=grow if auto else None)
+                    grown = tuple(self.figure.get_size_inches())
+                    if auto and (grown[0] > start_inches[0] + 1e-6 or grown[1] > start_inches[1] + 1e-6):
+                        box["grown"] = grown
+                else:
+                    renderer = draw(None)
+                    box["overlaps"], box["fixes"] = textfit.find_overlaps(self.figure, renderer), []
                 box["renderer"] = renderer
             except RenderCancelled:
                 box["cancelled"] = True
@@ -377,13 +627,141 @@ class FigureView(QWidget):
                         if "cancelled" in box else f"Drawing failed: {box['error']}")
                 self.figure.text(0.5, 0.5, text, ha="center", va="center", color="0.4", wrap=True)
                 renderer = None
-            canvas.finished_background(renderer, key)
+            self.overlaps, self.fixes = box.get("overlaps", []), box.get("fixes", [])
+            self._set_overlap_status()
+            shown_key = key
+            if "grown" in box:  # Size "Auto": the figure grew - show it at its new size (scaled to fit)
+                canvas.busy = False
+                self.holder.auto_inches = box["grown"]
+                self.holder.place()
+                canvas.busy = True
+                shown_key = None
+                renderer = None  # drawn at the new size by the GUI
+            canvas.finished_background(renderer, shown_key)
             if renderer is not None:
                 self._on_draw_event(None)  # images of very many lines for this figure
             if getattr(self, "_queued", False):
                 self._queued = False
                 self.redraw()
         poll()
+
+    # ------------------------------------------------ zooming the view
+    MAX_PIXELS = 7000  # the canvas is at most this many logical pixels wide / high
+
+    def zoom_by(self, factor: float, anchor=None) -> None:
+        self.set_zoom(self.holder.zoom * factor, anchor)
+
+    def set_zoom(self, zoom: float, anchor=None) -> None:
+        """anchor: a point in the canvas (logical pixels) to keep under the mouse."""
+        inches = self.holder.inches()
+        window_mode = self.holder.page_cm is None and self.holder.auto_inches is None
+        vp = self.scroll.viewport()
+        base, _, _ = fit_geometry(max(vp.width(), 50), max(vp.height(), 50), inches, 1.0, window_mode)
+        largest = self.MAX_PIXELS / max(inches[0] * base, inches[1] * base, 1.0)
+        zoom = float(min(max(zoom, 0.25), max(1.0, largest)))
+        if abs(zoom - 1.0) < 0.03:
+            zoom = 1.0
+        old = self.holder.zoom
+        if zoom == old:
+            return
+        hbar, vbar = self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()
+        if anchor is not None:
+            ax_, ay_ = anchor.x() + self.canvas.x(), anchor.y() + self.canvas.y()
+            vx, vy = ax_ - hbar.value(), ay_ - vbar.value()
+        self.holder.zoom = zoom
+        self.holder.place()
+        if anchor is not None:
+            k = zoom / old
+            hbar.setValue(int((anchor.x() * k) + self.canvas.x() - vx))
+            vbar.setValue(int((anchor.y() * k) + self.canvas.y() - vy))
+        self._show_zoom()
+
+    def _show_zoom(self) -> None:
+        self.zoom_label.setText(f"{self.holder.zoom * 100:.0f} %")
+
+    # ------------------------------------------------ overlapping texts
+    def _check_overlaps(self) -> None:
+        if self.canvas.busy:
+            return
+        try:
+            renderer = self.canvas.get_renderer()
+            self.overlaps = textfit.find_overlaps(self.figure, renderer)
+        except Exception:  # noqa: BLE001 - nothing to report then
+            self.overlaps = []
+        self._set_overlap_status()
+        self.canvas.update()
+
+    def _set_overlap_status(self) -> None:
+        n = len(self.overlaps)
+        b = self.overlap_button
+        b.setText("\u2713 texts clear" if not n else f"\u26a0 {n} overlap{'s' * (n != 1)}")
+        b.setStyleSheet("" if not n else f"color: {error_color()}; font-weight: bold;")
+        tip = ["Texts that collide in the figure (tick labels, labels, titles, legends, colour bars)."]
+        if self.fixes:
+            tip.append("Fixed while drawing (Avoid overlaps): " + "; ".join(self.fixes) + ".")
+        if n:
+            tip.append("Left: " + "; ".join(o.text for o in self.overlaps[:8]) + ("; \u2026" if n > 8 else ""))
+            tip.append("Try: a larger Size, a smaller Text size, more Spacing, or per subplot in Layout\u2026: "
+                       "X ticks / Y ticks / X rot.")
+        b.setToolTip("\n".join(tip))
+        menu = self.overlap_menu
+        menu.clear()
+        act = menu.addAction("Outline overlapping texts in red")
+        act.setCheckable(True)
+        act.setChecked(self.show_outlines)
+        act.toggled.connect(self._toggle_outlines)
+        if self.fixes:
+            menu.addSection("Fixed while drawing")
+            for f in self.fixes[:12]:
+                menu.addAction(f).setEnabled(False)
+        if n:
+            menu.addSection("Overlaps")
+            for o in self.overlaps[:20]:
+                menu.addAction(o.text).setEnabled(False)
+        self.canvas.outlines = [bb for o in self.overlaps for bb in o.boxes] if self.show_outlines else []
+
+    def _toggle_outlines(self, on: bool) -> None:
+        self.show_outlines = on
+        self._set_overlap_status()
+        self.canvas.update()
+
+    def _background_draw(self) -> None:
+        """Draw the (unchanged) figure again in a background thread - for redraws after
+        zooming, panning or new line images when drawing takes a while."""
+        canvas = self.canvas
+        if canvas.busy:
+            canvas._pending_draw = True
+            return
+        w, h = canvas.get_width_height(physical=True)
+        key = (w, h, self.figure.dpi)
+        box = {}
+
+        def run():
+            from matplotlib.backends.backend_agg import RendererAgg
+            try:
+                r = RendererAgg(w, h, key[2])
+                t = time.perf_counter()
+                self.figure.draw(r)
+                canvas.last_draw_seconds = time.perf_counter() - t
+                box["renderer"] = r
+            except Exception as e:  # noqa: BLE001 - drawn normally afterwards
+                box["error"] = e
+
+        canvas.busy = True
+        thread = threading.Thread(target=run, daemon=True, name="npyviewer-redraw")
+        thread.start()
+
+        def poll():
+            if thread.is_alive():
+                QTimer.singleShot(15, poll)
+                return
+            renderer = box.get("renderer")
+            if renderer is None:
+                canvas.last_draw_seconds = 0.0  # draw it in the GUI thread instead
+            canvas.finished_background(renderer, key)
+            if renderer is not None:
+                canvas.draw_event_after_background()
+        QTimer.singleShot(15, poll)
 
     def stop_drawing(self) -> None:
         self._stop_drawing = True
@@ -403,6 +781,8 @@ class FigureView(QWidget):
         zooming with the mouse wheel does not start a new image for every step)."""
         if threading.current_thread() is not threading.main_thread() or self.canvas.busy:
             return  # the background drawing: checked when it is shown
+        if _event is not None:
+            self._overlap_timer.start()  # zoomed / resized: are texts still clear?
         stale = [layer for layer in layers_of(self.figure)
                  if layer.wanted() not in (layer.target, layer.pending_target)]
         if stale:

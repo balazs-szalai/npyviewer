@@ -66,10 +66,11 @@ Press **F1** in the viewer for the built-in user guide.
   Tools -> Group parameters (Ctrl+G), e.g. fit start values. In the plot setup
   the *Files* column splits a Y's subplot into one panel per group or draws it
   only for files where a variable is true.
-- **Blocks repeated per group** (Layout... -> Repeat per group): a split subplot
-  (`G = psd fit / resid resid`) is drawn once for every group of files with the
-  same value of a variable, side by side, below each other or in a grid; each
-  copy shows only its group's files ("subsubplots").
+- **Repeated per group** (Layout... -> Repeat per group): the whole layout - or
+  a split subplot (`G = psd fit / resid resid`) - is drawn once for every group
+  of files with the same value of a variable (e.g. `run = folder`), side by
+  side, below each other or in a grid: the groups outside, the subplots inside;
+  each copy shows only its group's files ("subsubplots").
 - **Your own functions**: Tools -> User functions edits
   `%APPDATA%\npyviewer\user_functions.py`; its functions, imports (e.g.
   `import scipy.signal as sig`) and constants can be used in every expression.
@@ -79,6 +80,16 @@ Press **F1** in the viewer for the built-in user guide.
   viewer's `.venv` with uv; remembered in `%APPDATA%\npyviewer\packages.txt`
   and reinstalled by the launcher when `.venv` is rebuilt (`uv sync --inexact`
   keeps them).
+- **Size, text, overlaps** (Figure tab): *Size* shows the figure at a page size
+  (1 / 2 columns, A4 width, slide, poster, custom cm) - what you see is what is
+  saved and exported; *Text* (base pt), *Spacing*; a status button measures all
+  texts after every drawing and outlines overlaps in red; *Avoid overlaps*
+  shortens numbers, thins / rotates crowded ticks, moves 10^n factors into the
+  label, shrinks or drops legends that cover the plot, and shrinks text if
+  subplots still collide (`textfit.py`). Per subplot: X/Y ticks, X rotation.
+  *Size: Auto* grows the figure until the texts fit. *View* - / + (Ctrl+wheel)
+  zooms the view of the figure, with scroll bars; matplotlib's own zoom / pan
+  stay as they are. Slow redraws (zoom, pan) happen in a background thread.
 - **Helper processes** (Settings -> Per-file Python work, default cores - 1):
   per-file Python work (fits, loops, plain user functions, once-per-group
   expressions) and loading of many files run in separate processes
@@ -136,6 +147,7 @@ src/npyviewer/
   drawing.py          fast drawing: line outlines, collections, LinesLayer
   rasterize.py        drawing very many lines in helper processes
   layout.py           free subplot layouts (text grid)
+  textfit.py          finding and fixing overlapping texts in a drawn figure
   widgets/layout_dialog.py  Figure -> Layout... editor
   widgets/group_params.py   Tools -> Group parameters (gparam values per group)
   userscript.py, user.py   your user_functions.py and its decorators
@@ -187,47 +199,38 @@ file*, *Show all files* and *Close file*.
 The **Plot setup** panel under the tree holds a list of variables. Each one is
 either an item from the file or a computed expression. Variables refer to key
 paths, so they are evaluated for **every included file**. One setup gives
-one line per file, or one heatmap row per file.
+one line per file; a 2-D value (e.g. `fstack(y)`) is drawn as a heatmap.
 
 Roles:
 
 - **X**: the x axis of a column. Each column can have its own X. A column
   without one uses the first X.
 - **Y**: drawn in subplot (**Row**, **Col**). Subplots in the same column
-  share x. **Style** is *Lines* or *Heatmap*. **Share all x** / **Share all y**
+  share x. **Style** is *Lines / heatmap* (or an aggregate). **Share all x** / **Share all y**
   in the Figure tab give every subplot the same x and/or y range, so zooming
   one zooms all.
-- **File value**: a single number per file, e.g. `meta / B_T`. It is used as
-  the heatmap's y axis, and lines are coloured by it when a colormap is used.
+- **File value**: a single number per file, e.g. `meta / B_T`. Lines are
+  coloured by it when a colormap is used.
 - **—**: not drawn, but usable in expressions.
 
-**One line from all files:** the Style can also be *Mean of files*, *Mean ±
-std of files* (shaded band), *Median of files*, *Min–max of files* (shaded band),
-*Sum of files*, or *Mean per file value*. The last one draws one averaged line per
-File value, e.g. per temperature.
+**One line from all files:** averages are expressions - `fmean(y, x)`,
+`fmedian`, `fstd`, `fminimum` / `fmaximum`, `fsum`, `fmean(y, x, by=T)` (one
+line per value); drawn once. Different x per file: `grid="union"` / `"overlap"`.
+(Setups with the former "... of files" styles are converted to these.)
 
-**Files with different x** (shifted, other ranges or lengths): *Average on* in
-the Figure tab chooses one of these:
+**Where a file is:** every expression can use `file_path`, `folder` (its
+folder's name, e.g. one folder per run), `file_name` and `path_parts` - e.g.
+`fmean(y, by=folder)`, `folder == "run_3"`, or Files -> Split by a variable
+`run = folder`.
 
-- *x of first file*: everything is interpolated onto the first file's x.
-- *each x grid separately*: files with identical x are averaged together, one
-  line per distinct grid.
-- *common x (full range)*: a common x as fine as the finest file, over all
-  ranges.
-- *common x (overlap)*: the same, only where all files have data.
-- *x bins*: no interpolation; all points averaged in x bins.
-
-Heatmap: each file is one row (a 2-D array contributes all its rows), x comes
-from the column's X, and colour shows the value. Files with different x grids
-are fine. The **Style** dropdown chooses the heatmap's y axis:
-
-- *Heatmap (auto)*: the File value variable if there is one, else file names.
-- *Heatmap: <variable>*: rows are placed at that variable's value, e.g. a
-  temperature stored in the file or an expression like `1/d['meta']['T_K']`.
-  The variable must be one number per file. To appear in the list, it must
-  have the role File value or —. Right-click it in the tree and choose *Add as
-  variable*.
-- *Heatmap: file names* / *file #*.
+Heatmap: drawn for one 2-D array, e.g. `fstack(y)` (all files stacked, one row
+per file) or any other 2-D result. x comes from the subplot's X (one value per
+column); the Style *Heatmap, y = <variable>* places the rows at that variable
+(a number per file, or a 1-D array). If the X or y variable is an array per file
+that differs between files (or a 2-D array of the map's shape), every point is
+drawn at its own x and y - e.g. a frequency sweep with a drifting temperature,
+shown over the real frequency and temperature. Large per-point maps are drawn
+as block means.
 
 With a value axis, **Heatmap rows** (Figure tab) chooses between *Fill gaps*
 (rows stretch to meet their neighbours) and *Equal height* (all rows equally
@@ -235,7 +238,7 @@ thick, with empty space where nothing was measured: 1, 2, 10, 11 shows two
 pairs with a gap). **log y** gives a logarithmic value axis.
 
 **Same y** decides what happens when several files have the same y value:
-*Split row* (default: the strip is shared, so every file stays visible),
+*Split row* (default: the strip is shared, so every row stays visible),
 *Average* / *Median* (combined into one row; other x grids are interpolated
 onto the first file's x), or *First file* / *Last file* (tree order).
 

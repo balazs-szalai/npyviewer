@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
+from .theme import error_color
 from .. import expressions, userscript
 
 
@@ -95,7 +96,7 @@ class UserFunctionsDialog(QDialog):
         try:
             names = userscript.run(text)
         except Exception:  # noqa: BLE001 - shown to the user
-            self.status.setStyleSheet("color: #b00020;")
+            self.status.setStyleSheet(f"color: {error_color()};")
             self.status.setPlainText("Not used - fix this first (the file was not changed):\n\n"
                                      + userscript.format_error())
             return

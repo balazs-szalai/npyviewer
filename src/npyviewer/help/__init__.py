@@ -73,6 +73,10 @@ already open are not loaded twice.</p>
 <p>Several files are read at the same time (8 by default), which makes a big difference for many small files on
 network or ssh-mounted folders. The number is in <a href="topic:settings">Settings</a> &rarr; <i>Parallel file
 loading</i>; the status bar shows how long loading took. The order of the files is not affected.</p>
+<p>Folders are listed in the background, with a progress window (<i>Listing files&hellip; 4210 found</i>) that can be
+cancelled &ndash; on sshfs or rclone mounts listing alone can take a while, and the window stays usable meanwhile.
+Every folder is read only once. With many files (64 or more) the files themselves are loaded by the
+<a href="topic:speed">helper processes</a>.</p>
 <p class="tip">When <b>Allow pickle</b> is off, files with Python objects are found in a first quick pass and
 loaded after you confirm; with <i>Always allow</i> everything is loaded in one pass.</p>
 <h2>Order and names</h2>
@@ -119,8 +123,8 @@ structured arrays, and object arrays. Columns: <b>Name</b>, <b>Type</b>, <b>Shap
 <tr><td>Plot in new subplot below</td><td><b>P</b></td><td>A new subplot under the last one.</td></tr>
 <tr><td>Plot in new column</td><td><b>C</b></td><td>A new subplot to the right.</td></tr>
 <tr><td>Plot in subplot &rsaquo;</td><td></td><td>Into an existing subplot.</td></tr>
-<tr><td>Use as file value</td><td></td><td>A single number per file (e.g. the temperature) &ndash; the heatmap y axis
-  and line colours, see <a href="topic:heatmaps">Heatmaps</a>.</td></tr>
+<tr><td>Use as file value</td><td></td><td>A single number per file (e.g. the temperature) &ndash; colours the
+  lines by it, see <a href="topic:multi">Several files</a>.</td></tr>
 <tr><td>Add as variable</td><td></td><td>Not plotted, but usable in <a href="topic:expressions">expressions</a>.</td></tr>
 </table>
 <p>The item is referred to by its <i>path of keys</i> (e.g. <code>meta / T_K</code>), so the same variable is
@@ -153,8 +157,9 @@ _t("setup", "Plot setup: variables and roles", "plot setup variables role x y fi
 <tr><td>Role</td><td><b>X</b> &ndash; x axis of a column &bull; <b>Y</b> &ndash; drawn &bull;
   <b>File value</b> &ndash; one number per file &bull; <b>&mdash;</b> &ndash; only for expressions.</td></tr>
 <tr><td>Row, Col</td><td>Which subplot a Y goes to (<a href="topic:layout">Layout</a>); Col also for X.</td></tr>
-<tr><td>Style</td><td><b>Lines</b> (one per file), an aggregate over the files such as <b>Mean of files</b>
-  (<a href="topic:multi">Several files</a>), or a <b>Heatmap</b> variant (<a href="topic:heatmaps">Heatmaps</a>).</td></tr>
+<tr><td>Style</td><td><b>Lines</b> (one per file; averages over files are expressions like <code>fmean(y, x)</code>,
+  see <a href="topic:multi">Several files</a>); a 2-D value (e.g. <code>fstack(y)</code>) is a <b>heatmap</b>, with
+  its y positions chosen here too (<a href="topic:heatmaps">Heatmaps</a>).</td></tr>
 <tr><td>Files</td><td>For a Y: all files, <b>split</b> into one panel per group, or <b>only</b> the files where a
   variable is true (<a href="topic:groups">Working with groups</a>).</td></tr>
 <tr><td>Result</td><td>Shape and dtype for the file selected in the tree, or the error. With several files,
@@ -175,7 +180,7 @@ _t("setup", "Plot setup: variables and roles", "plot setup variables role x y fi
 <a href="topic:settings">Settings</a>).</p>
 """),
 
-_t("expressions", "Expressions (computed variables)", "expression compute formula sqrt numpy function helper movavg db normalize deg d meta derived aggregate fmean scipy user", """
+_t("expressions", "Expressions (computed variables)", "expression compute formula sqrt numpy function helper movavg db normalize deg d meta derived aggregate fmean scipy user file path folder file_name path_parts run", """
 <h1>Expressions</h1>
 <p>Click <b>+ Expression&hellip;</b> to compute a variable that is not in the file:</p>
 <p><img src="expression.png"></p>
@@ -184,6 +189,10 @@ _t("expressions", "Expressions (computed variables)", "expression compute formul
 <li><b>variables above it</b> in the Plot setup, by name;</li>
 <li><b>top-level keys</b> of the file directly (<code>x</code>, <code>time</code>, &hellip;) if they are valid Python names;</li>
 <li><b><code>d</code></b> &ndash; the whole file, e.g. <code>d['meta']['T_K']</code>;</li>
+<li><b>where the file is</b>: <code>file_path</code> (the full path), <code>folder</code> (the name of its folder
+    &ndash; e.g. one folder per run), <code>file_name</code> (without extension) and <code>path_parts</code> (all
+    parts of the path: <code>path_parts[-3]</code> is the folder above the folder). A key of the file with the same
+    name wins;</li>
 <li><b>every NumPy function</b> without prefix: <code>sqrt, abs, arctan2, unwrap, angle, mean, gradient,
     cumsum, fft.fft, &hellip;</code> and <code>np.&hellip;</code>, <code>pi</code>, <code>e</code>, <code>j</code> (=1j);</li>
 <li><b>helpers</b>: <code>movavg(a, n)</code> moving average, <code>db(a)</code> = 20&middot;log10|a|,
@@ -199,9 +208,14 @@ _t("expressions", "Expressions (computed variables)", "expression compute formul
 <tr><td><code>time * 1e3</code></td><td>x axis in ms</td></tr>
 <tr><td><code>signal - mean(signal)</code></td><td>remove the offset</td></tr>
 <tr><td><code>movavg(r, 50)</code></td><td>smoothed curve</td></tr>
-<tr><td><code>d['meta']['T_mK'] * 1e-3</code></td><td>a number from the metadata (e.g. as <a href="topic:heatmaps">file value</a>)</td></tr>
+<tr><td><code>d['meta']['T_mK'] * 1e-3</code></td><td>a number from the metadata (e.g. the y positions of a <a href="topic:heatmaps">heatmap</a>)</td></tr>
 <tr><td><code>max(abs(fft.rfft(signal)))</code></td><td>one number per file derived from the data</td></tr>
 <tr><td><code>signal - fmean(signal)</code></td><td>every file minus the average of all files</td></tr>
+<tr><td><code>fmean(signal, by=folder)</code></td><td>the average of every run (folder)</td></tr>
+<tr><td><code>folder == "run_3"</code></td><td>true for the files of one run &ndash; for <i>Files &rarr; Only where</i> or
+<code>where=</code></td></tr>
+<tr><td><code>np.shape(signal) == (10000,)</code></td><td>true for complete files &ndash; leaves out a half-written last
+file (<code>where=</code>, <i>Only where</i>)</td></tr>
 </table>
 <p>Expressions are evaluated for every file (many at once where possible, see <a href="topic:speed">Speed</a>).
 Your own functions go into <b>Tools &rarr; User functions</b> (<a href="topic:user">User functions</a>).</p>
@@ -254,28 +268,42 @@ subplot, or to <i>all subplots</i> that have no X of their own.</p>
 <tr><td>share x, share y</td><td>a group name: subplots with the same name share that axis' range (zooming one zooms
 all); <i>Share all x/y</i> in the figure options still shares everything</td></tr>
 <tr><td>Right label, min, max, log</td><td>the second y axis</td></tr>
+<tr><td>X ticks, Y ticks, X rot</td><td>about how many tick labels; rotation of the x tick labels (see
+<a href="topic:options">Figure options</a> &rarr; overlapping labels)</td></tr>
 </table>
-<h2>Repeating a block of subplots for every group of files</h2>
-<p>A split subplot can be drawn once <b>per group of files</b> &ndash; a small arrangement of subplots, copied for
-every frequency, temperature, &hellip; Each copy shows only its group's files. Example:</p>
+<h2>Repeating the layout for every group of files</h2>
+<p>The <b>whole layout</b> can be drawn once <b>per group of files</b>: the groups are the outer structure, and
+inside every copy the subplots are arranged as in the grid. In <b>Repeat per group</b> below the grid, choose for
+<i>(whole layout)</i> the variable with the group value &ndash; e.g. <code>run = folder</code> for one copy per
+measurement folder, or a frequency &ndash; and whether the copies go side by side, below each other or in a
+grid. Every copy shows only its group's files, and the top subplots of a copy get the group in their title.</p>
+<p>To show only some groups, let the group variable be <code>None</code> for the others, e.g.
+<code>run = folder if folder in ("run_1", "run_4") else None</code> (see
+<a href="topic:groups">Working with groups</a>).</p>
+<p class="tip">Expressions are computed over all ticked files, so for averages or stacks <i>per copy</i> use the
+same grouping in them: <code>fmean(y, x, by=run)</code>, <code>fstack(y, by=run)</code> &ndash; then every copy
+shows its own group's mean and map.</p>
+<p>Only a part of the layout can be repeated too: a split subplot &ndash; a small arrangement of subplots,
+copied for every frequency, temperature, &hellip; next to subplots that are not repeated. Example:</p>
 <pre>
 G
 S
 G = psd fit / resid resid
 </pre>
-<p>In <b>Repeat per group</b> below the grid, choose for <code>G</code> the variable with the group value (e.g.
+<p>In <b>Repeat per group</b>, choose for <code>G</code> the variable with the group value (e.g.
 <code>freq1_Hz</code>) and how the copies are arranged: <i>side by side</i>, <i>below each other</i> or <i>in a
 grid</i> (with a number of columns, 0 = automatic). In the Plot setup put variables into <code>psd</code>,
 <code>fit</code> and <code>resid</code> as usual; <code>S</code> (not repeated) shows all files, e.g. a summary.
 The top subplots of every copy get the group in their title. The per-subplot settings apply to every copy; sharing
 groups work within a copy. Whether the same subplot shares its x / y range across the copies is the figure option
-<i>Panels share x / y</i>. Grouped values such as <code>fmean(y, by=freq1_Hz)</code> or a fit per group fit right
+<i>Panels share x / y</i> (heatmaps never share their y this way: their y is a position, and each group usually
+covers its own range). Grouped values such as <code>fmean(y, by=freq1_Hz)</code> or a fit per group fit right
 in (see <a href="topic:groups">Working with groups of files</a>).</p>
 <p>The layout is stored with the figure options: it is remembered, saved with <a href="topic:saved">saved figures</a>,
 and exported scripts reproduce it.</p>
 """),
 
-_t("multi", "Several files: per file or averaged", "multiple files overlay compare colours colors colormap legend file colours cycle average mean median std sum min max aggregate combine band per file value", """
+_t("multi", "Several files: per file or averaged", "multiple files overlay compare colours colors colormap legend file colours cycle average mean median std sum min max aggregate combine per file value", """
 <h1>Several files</h1>
 <p>Variables are defined by key paths and expressions, so they are evaluated for <b>every ticked file</b>. A
 setup with <code>time</code> as X and <code>r</code> as Y draws one line of <code>r</code> per file.</p>
@@ -283,74 +311,55 @@ setup with <code>time</code> as X and <code>r</code> as Y draws one line of <cod
 <li><b>File colours</b> (Figure tab): <i>Cycle</i> uses the standard colours and a legend; <i>Colormap</i>
     colours the files along the chosen colormap and adds a colorbar; <i>Auto</i> uses the cycle up to 10 files
     and the colormap above that.</li>
-<li>With a <a href="topic:heatmaps">File value</a> (e.g. temperature), the colormap follows that value instead
+<li>With a <b>File value</b> (e.g. temperature), the colormap follows that value instead
     of the file number.</li>
 <li>When a subplot holds several variables, they get different line styles; colours still mean files.</li>
 <li>Untick files in the tree to hide them, or right-click &rarr; <b>Show only this file</b>.</li>
 </ul>
 <h2>One line from all files: averaging</h2>
-<p>With many files, hundreds of lines are hard to read. Set the <b>Style</b> of a Y variable in the Plot setup to
-an aggregate, and all ticked files are combined into <b>one line</b>:</p>
-<p><img src="aggregate.png"></p>
-<table>
-<tr><th>Style</th><th>Draws</th></tr>
-<tr><td>Mean of files</td><td>the average over the files</td></tr>
-<tr><td>Mean &plusmn; std of files</td><td>the average, with a shaded band of &plusmn; one standard deviation</td></tr>
-<tr><td>Median of files</td><td>the median &ndash; robust against a few outlier files</td></tr>
-<tr><td>Min&ndash;max of files</td><td>the average, with a shaded band from the minimum to the maximum</td></tr>
-<tr><td>Sum of files</td><td>the sum over the files</td></tr>
-<tr><td>Mean per file value</td><td>one averaged line per <a href="topic:heatmaps">File value</a> &ndash; e.g. all files
-  measured at the same temperature become one line, coloured by the temperature (right)</td></tr>
-</table>
-<p>The legend says how many files went into each line. Untick files in the tree to leave
-them out. You can mix styles: e.g. the per-file lines in one subplot and their mean in another, or the same
-variable twice (add an expression that just refers to it, e.g. <code>r_mean</code> = <code>r</code>, and give
-that one the aggregate style). Aggregates work for 1-D
-data; complex data is combined as shown by the complex mode (Abs for <i>Re &amp; Im</i>).</p>
-<h2>Files with different or shifted x</h2>
-<p>When the files were measured at different x values &ndash; shifted, different ranges or different lengths &ndash;
-<b>Average on</b> in the Figure tab decides how they are combined:</p>
-<p><img src="grid_modes.png"></p>
-<table>
-<tr><th>Average on</th><th>What happens</th></tr>
-<tr><td>x of first file</td><td>every file is interpolated onto the x of the first file (default).</td></tr>
-<tr><td>each x grid separately</td><td>files with <i>identical</i> x values are averaged together; every distinct x
-  grid gives its own line &ndash; e.g. two shifted measurement series appear as two lines on top of each other.</td></tr>
-<tr><td>common x (full range)</td><td>a common, evenly spaced x covering all files' ranges, as fine as the finest
-  file; every file is interpolated onto it and counts only where it has data.</td></tr>
-<tr><td>common x (overlap)</td><td>the same, but only where <i>all</i> files have data &ndash; every point averages
-  the same files.</td></tr>
-<tr><td>x bins</td><td>no interpolation: x is cut into bins about one point spacing wide and all measured points of
-  all files in a bin are averaged (the line's x is the mean x of those points). Best for scattered or noisy x.</td></tr>
-</table>
-<p>This applies to all the &ldquo;&hellip; of files&rdquo; styles and to <i>Mean per file value</i>, and exported
-scripts do the same. (Heatmap rows use <i>x of first file</i> for <i>Same y: Average / Median</i>.)</p>
+<p>With many files, hundreds of lines are hard to read. Averages over files are <b>expressions</b>
+(<a href="topic:overfiles">Functions over all files</a>): add e.g. <code>r_mean = fmean(r, x)</code> and plot it
+&ndash; it is drawn once, labelled &ldquo;(all files)&rdquo;. Likewise <code>fmedian</code>, <code>fstd</code>,
+<code>fminimum</code>/<code>fmaximum</code> (e.g. <code>fmean(r, x) + fstd(r, x)</code> and <code>-</code> for a
+&plusmn; std envelope), <code>fsum</code>, and one averaged line per temperature with
+<code>fmean(r, x, by=T)</code> (drawn once per group). Files with different x: <code>fmean(r, x, grid="union")</code>
+(evenly spaced over all ranges) or <code>grid="overlap"</code> (only where all files have data).</p>
+<p class="tip">Setups saved with the former &ldquo;Mean of files&rdquo; &amp; co. styles are converted on loading: the
+variable stays (not drawn) and expressions such as <code>r_mean = fmean(r, x)</code> take its place.</p>
 <p class="tip">If a variable fails in some files (e.g. a key is missing), the rest is still drawn; the Result
 column says <i>&#9888; k/n files</i> and the subplot lists the errors.</p>
 """),
 
-_t("heatmaps", "Heatmaps: one row per file", "heatmap colormap image rows file value temperature y axis equal height fill gaps same y duplicates average median split robust log colour projections projection tomography marginal", """
+_t("heatmaps", "Heatmaps", "heatmap colormap image rows fstack stack 2d array temperature y axis positions mesh pcolormesh per point coordinates equal height fill gaps same y duplicates average median split robust log colour projections projection tomography marginal", """
 <h1>Heatmaps</h1>
-<p>Set the <b>Style</b> of a Y variable to a <b>Heatmap</b>: every file becomes one row, x comes from the
-column's X, and the colour shows the value. Files with different x grids work. (A 2-D array gives one row per
-array row.)</p>
+<p>A heatmap is drawn for <b>one 2-D array</b>, by itself &ndash; no special style: give a Y variable a 2-D value
+and the Style <b>Lines / heatmap</b> shows it as a heatmap. The usual source is
+<code>fstack(y)</code>: all ticked files stacked, one row per file
+(<a href="topic:overfiles">Functions over all files</a>). Any other 2-D result works too, and so does the 2-D
+array of a single file.</p>
 <p><img src="heatmap.png"></p>
-<h2>Heatmap + projections</h2>
-<p>The Style <b>Heatmap + projections</b> adds two small plots to the heatmap's subplot: above it the mean over
-its rows along x, to its right the mean of every row at the row's y position (e.g. the temperature) &ndash;
-like a tomography image with its projections. Its y axis follows the heatmap style chosen before (auto, a
-variable, file names&hellip;). Several of these can be put next to each other or below each other with
-Row and Col like any subplot. (Exported scripts draw the heatmap without the projections.)</p>
-<h2>What the y axis shows</h2>
-<p>The Style dropdown chooses it:</p>
+<h2>Where the points go: x and y</h2>
 <ul>
-<li><b>Heatmap (auto)</b> &ndash; the <b>File value</b> variable if there is one, otherwise the file names.</li>
-<li><b>Heatmap: <i>variable</i></b> &ndash; rows are placed at that variable's value, e.g. a temperature from the
-    file or an expression like <code>1/d['meta']['T_K']</code>. It must be one number per file. Variables with
-    the role <i>File value</i> or <i>&mdash;</i> are offered (right-click it in the tree &rarr; <i>Add as variable</i>).</li>
-<li><b>Heatmap: file names</b> / <b>file #</b>.</li>
+<li><b>x</b> comes from the subplot's <b>X</b>, as for lines: one value per column (e.g. the frequency axis every
+file shares). Without an X: column numbers.</li>
+<li><b>y</b>: Style <b>Heatmap, y = <i>variable</i></b>. A number per file (e.g. the temperature of each file)
+gives one y per row; a 1-D array (e.g. <code>fstack(T)</code>) likewise. Without one: row numbers.</li>
+<li><b>Every point at its own position</b>: when the X or the y variable is an <b>array per file</b> that differs
+between the files (or a 2-D array of the heatmap's shape, e.g. <code>fstack(T_points)</code>), every point is
+placed at its own x and y. Example: a resonator measured while sweeping the frequency <i>and</i> drifting in
+temperature &ndash; with <code>Z = fstack(response)</code>, X = the frequency of every point, y = the temperature
+of every point, the map shows the response over the real frequency and temperature, not over row numbers.
+Files with different frequency grids are fine this way.</li>
+<li>Very large maps with per-point positions are drawn as block means of at most about 1500 &times; 2000 cells
+(more cannot be seen anyway); zoom works as usual.</li>
+<li>Groups: <code>fstack(y, by=T)</code> gives one array per group &ndash; split the subplot by the group
+(<a href="topic:groups">Working with groups</a>) to see each.</li>
 </ul>
-<h2>Rows on a value axis</h2>
+<h2>Heatmap + projections</h2>
+<p>The Style <b>Heatmap + projections</b> adds two small plots: above, the mean over the rows along x; to the right,
+the mean of every row at its y &ndash; like a tomography image with its projections. (Exported scripts draw the
+heatmap without the projections.)</p>
+<h2>Rows on a value axis (one y per row)</h2>
 <p><img src="heatmap_rows.png"></p>
 <ul>
 <li><b>Heatmap rows: Fill gaps</b> &ndash; every row stretches to meet its neighbours (left).</li>
@@ -358,8 +367,9 @@ Row and Col like any subplot. (Exported scripts draw the heatmap without the pro
     empty, so values 1, 2, 10, 11 look like what they are (right).</li>
 <li><b>log y</b> makes the value axis logarithmic.</li>
 </ul>
-<h2>Files with the same value</h2>
-<p><b>Same y</b> decides what happens when several files have the same y value:</p>
+<h2>Rows with the same y</h2>
+<p><b>Same y</b> decides what happens when several rows (files) have the same y value &ndash; e.g. averaging
+repeated measurements at one temperature:</p>
 <p><img src="same_y.png"></p>
 <ul>
 <li><b>Split row</b> (default) &ndash; the strip is shared, every file stays visible.</li>
@@ -399,7 +409,7 @@ for every file with the same structure. Saved figures are stored with the other 
 restarts. To make a figure into a Python script instead, use <a href="topic:export">Export script</a>.</p>
 """),
 
-_t("options", "Figure options", "figure options grid legend log style markers complex colormap toolbar zoom pan save navigation", """
+_t("options", "Figure options", "figure options grid legend log style markers complex colormap toolbar zoom pan save navigation size page cm column slide text font size spacing overlap overlapping labels ticks crowded rotate", """
 <h1>Figure options</h1>
 <table>
 <tr><th>Option</th><th>Effect</th></tr>
@@ -412,10 +422,41 @@ _t("options", "Figure options", "figure options grid legend log style markers co
 <tr><td>Complex mode</td><td>Complex data as Re &amp; Im (dashed), Abs, Phase, Re or Im.</td></tr>
 <tr><td>Colormap, reverse, robust limits, log colour, Heatmap rows, Same y</td><td>See <a href="topic:heatmaps">Heatmaps</a>.</td></tr>
 <tr><td>File colours</td><td>See <a href="topic:multi">Several files</a>.</td></tr>
-<tr><td>Average on</td><td>How averaged lines combine files with different x &ndash; see <a href="topic:multi">Several files</a>.</td></tr>
 <tr><td>Export script&hellip;</td><td>See <a href="topic:export">Exporting</a>.</td></tr>
+<tr><td>Size, Text, Spacing, Avoid overlaps</td><td>See below.</td></tr>
 </table>
 <p>All options are remembered between sessions.</p>
+<h2>Size, text and overlapping labels</h2>
+<p>Whether tick labels, titles and colour bars collide depends on the figure's final size &ndash; and the window is
+rarely the size the figure is saved at. So:</p>
+<ul>
+<li><b>Size</b>: <i>Window</i> (as large as the window), <i>Auto (as large as needed)</i> (starts at the window's
+size and grows until the texts fit &ndash; up to 4 times larger; shown scaled to fit, and the status menu says how
+large it became), a page size (1 column 8.6 cm, 2 columns 17.8 cm, A4 width,
+slide 16:9, poster panel) or <i>Custom</i> (width &times; height in cm). With a page size the window shows exactly
+that page, scaled to fit: text, ticks and spacing look as in the saved image (toolbar &rarr; save) and in the
+exported script, which gets the same size.</li>
+<li><b>Text</b>: the base text size in pt (tick labels and axis labels; titles and legends scale with it).
+<i>auto</i>: matplotlib's 10 pt.</li>
+<li><b>Spacing</b>: room between the subplots: Tight, Normal, Loose, Very loose.</li>
+<li>The button next to them shows <b>&#10003; texts clear</b> or <b>&#9888; 3 overlaps</b>: after every drawing (and
+after zooming) all texts are measured. Overlapping ones are outlined in red (switch that off in the button's menu),
+and the menu lists what collides with what &ndash; e.g. <i>title of B / x tick labels of A</i>, tick labels crowding
+each other, texts running into another subplot or cut off at the edge, a plot squeezed by its texts, a legend
+covering its plot.</li>
+<li><b>Avoid overlaps</b> (on by default) fixes the usual cases while drawing (with Size <i>Auto</i> the figure
+grows instead of the text getting smaller): crowded tick labels get a shorter
+number format (&times;10<sup>n</sup>) and fewer ticks, or are rotated; a &times;10<sup>n</sup> factor that collides
+moves into the axis label; a legend that covers its plot gets smaller or is left out; if texts of different subplots
+still collide, all text gets a little smaller. The button's menu lists what was done. What is left is shown in red.</li>
+<li><b>View</b> &minus; / % / +: zoom the view of the figure (also <b>Ctrl + mouse wheel</b>, around the mouse); the
+scroll bars and the mouse wheel move around in a large figure, a click on the % goes back to 100 % (fit). The figure
+itself keeps its size &ndash; only the view gets closer. matplotlib's own zoom and pan in the toolbar still move the
+data inside the plots.</li>
+<li>Per subplot (<a href="topic:freelayout">Layout&hellip;</a>): <b>X ticks</b> / <b>Y ticks</b> (about how many tick
+labels) and <b>X rot</b> (rotate the x tick labels, e.g. 30). Subplots with these settings are left alone by
+<i>Avoid overlaps</i>.</li>
+</ul>
 """),
 
 _t("export", "Exporting a figure as a Python script", "export script python reproducible matplotlib code fine tuning savefig standalone user functions fmean", """
@@ -533,12 +574,6 @@ stacked array to stacked array without looking at every file in between.</li>
 arrays of different lengths, &hellip;) is computed file by file, exactly as before. The results are the
 same either way.</li>
 </ul>
-<h2>Averages over files</h2>
-<p>The &ldquo;&hellip; of files&rdquo; styles are computed in the background too, after the variables
-(<i>Averaging 37 / 120 files</i>), in blocks of many files at a time handed to the threads; files on the same
-x grid are taken straight from the stacked arrays. The averaged curves are remembered:
-redrawing (grid, legend, colours, &hellip;) or switching back to an earlier <i>Average on</i> mode does not
-recompute them.</p>
 <h2>Progress</h2>
 <p>Computations that take longer than a moment run in the background: the window stays usable and the status
 bar shows <i>Computing 37 / 120</i> with a <b>Cancel</b> button (the figure then keeps its previous state).
@@ -575,8 +610,7 @@ must have the same length) &ndash; the same array for every file</td></tr>
 <tr><td><code>fmean(y, x)</code></td><td>with x: the files are put on a common x grid, averaged there, and every
 file sees the result at its own x (NaN outside the grid)</td></tr>
 <tr><td><code>fmean(y, x, grid="union")</code></td><td>grid: <code>"first"</code> (x of the first file, the default),
-<code>"union"</code> (evenly spaced over all files' ranges) or <code>"overlap"</code> (only where all files have data)
-&ndash; as <i>Average on</i> in the figure</td></tr>
+<code>"union"</code> (evenly spaced over all files' ranges) or <code>"overlap"</code> (only where all files have data)</td></tr>
 <tr><td><code>fstd</code>, <code>fmedian</code>, <code>fminimum</code>, <code>fmaximum</code>, <code>fsum</code>,
 <code>fcount</code></td><td>likewise: standard deviation (population, ddof=0), median, minimum, maximum, sum, and how
 many files have a value at each point</td></tr>
@@ -632,6 +666,8 @@ on a whole group at once, e.g. <code>fstack(y, by=freq).std(axis=0)</code></td><
 <tr><td><code>fgroup(freq)</code></td><td>the number of its group: 0, 1, 2, &hellip; in order of the values &ndash;
 e.g. <code>[0.5, 1, 2][fgroup(freq)]</code> picks a value per group</td></tr>
 <tr><td><code>fvalues(freq)</code></td><td>the sorted distinct values (the same array for every file)</td></tr>
+<tr><td><code>fmean(y, by=folder)</code></td><td>groups by the folder the files are in (e.g. one folder per run;
+<code>folder</code>, <code>file_path</code>, <code>path_parts</code> are available in every expression)</td></tr>
 <tr><td><code>gparam("p0", freq, default=[145000, 120, 1000])</code></td><td>a value you set per group in a table (below)
 </td></tr>
 </table>
@@ -655,7 +691,7 @@ files are not ticked keep their values (shown grey).</p>
 <ul>
 <li><b>Split into panels by &lt;variable&gt;</b>: its subplot becomes one panel per group (in a small grid inside the
 subplot, titled e.g. &ldquo;freq1_Hz = 145000&rdquo;); each panel shows only that group's files.
-Whether the panels share x and y is set by the figure options <i>Panels share x / y</i>. Works with the Row/Col grid and with
+Whether the panels share x and y is set by the figure options <i>Panels share x / y</i> (not the y of heatmaps). Works with the Row/Col grid and with
 <a href="topic:freelayout">free layouts</a> (the panels then take the subplot's title, limits and second y axis).
 </li>
 <li><b>Only files where &lt;variable&gt; is true</b>: drawn just for those files. Make the condition with an
@@ -663,9 +699,19 @@ expression, e.g. <code>sel = freq1_Hz == 145000</code>, and put the variable in 
 place groups by hand.</li>
 </ul>
 <p>Lines, averages and heatmaps all respect the split and the filter.</p>
+<h2>Choosing which groups are shown</h2>
+<p>Panels and repeated copies are made for every value of the group variable among the ticked files. Files whose
+value is <code>None</code> are left out, so the group variable itself chooses the groups:</p>
+<pre>
+run = folder if folder in ("run_1", "run_4") else None
+run = freq1_Hz if freq1_Hz &lt; 150000 else None
+</pre>
+<p>(<code>where=</code> in <code>fstack</code>/<code>fmean</code> only decides which files go into that result; the
+other files still have their group.) Unticking files in the tree leaves them out as well.</p>
 <h2>Several subplots per group</h2>
 <p>To get a whole arrangement of subplots for every group (e.g. spectrum + fit, heatmap and residual, copied for each
-frequency), use a block repeated per group in <a href="topic:freelayout">Layout&hellip;</a>.</p>
+run or frequency), repeat the layout per group in <a href="topic:freelayout">Layout&hellip;</a> &rarr; <i>Repeat per
+group</i> &rarr; <i>(whole layout)</i>: the groups outside, your subplots inside each.</p>
 """),
 
 _t("user", "User functions and Python packages (scipy, ...)", "user functions own python script import scipy package install pip uv module def decorator elementwise rowwise reduces custom library", """
@@ -815,8 +861,9 @@ _t("trouble", "Troubleshooting", "error problem warning red message missing key 
   Expressions can only use variables <i>above</i> them &ndash; reorder with &#9650; &#9660;.</td></tr>
 <tr><td><i>&#9888; 3/40 files</i></td><td>Fails in some files only &ndash; hover the cell to see which and why.</td></tr>
 <tr><td>&ldquo;contains pickled Python objects&rdquo;</td><td>Tick <b>Allow pickle</b> (<a href="topic:pickle">Pickle</a>).</td></tr>
-<tr><td>Heatmap shows file names instead of values</td><td>The chosen y variable is missing or not one number per file &ndash; the
-  message in the plot says which.</td></tr>
+<tr><td>Lines instead of a heatmap</td><td>A heatmap is drawn for one 2-D array: use <code>fstack(y)</code> (all
+  files stacked) instead of the per-file <code>y</code>. With several different 2-D arrays (one per file or per
+  group) split the subplot or pick one.</td></tr>
 <tr><td>The viewer does not start</td><td>Run <code>npyviewer-debug.bat</code> to see the error (<a href="topic:launch">Starting</a>).</td></tr>
 <tr><td>Windows keeps asking which program should open .npy files</td><td>See <a href="topic:launch">Starting the viewer</a>
   &rarr; <code>fix-npy-association.reg</code>.</td></tr>
