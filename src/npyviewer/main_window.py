@@ -13,12 +13,13 @@ from PySide6.QtWidgets import (
     QTreeView, QWidget,
 )
 
-from . import __version__, procload, procpool
+from . import __version__, fileagg, procload, procpool
 from .datasets import Dataset, consolidate, natural_key, numpy_files_in, unique_labels
 from .export import export_script
 from .figures import FigureStore, describe, same_figure, snapshot, variables_of
 from .loader import load_many
 from .evaluation import Cancelled, Evaluator
+from .expressions import expression_names
 from .plotspec import evaluate_all, from_json, to_json
 from .settings import Settings
 from .settings_dialog import SettingsDialog
@@ -54,6 +55,7 @@ class MainWindow(QMainWindow):
         self._agg_task = None        # background averaging, see _start_figure_phase
         self._last_compute_note = ""
         self.datasets: list[Dataset] = []
+        self.sources: list[dict] = []  # how the files were opened (File -> Export as NPY Viewer script)
         self.current: Dataset | None = None  # file of the item selected in the tree
 
         self.tree = DataTree()
@@ -77,6 +79,7 @@ class MainWindow(QMainWindow):
         self.tree.closeRequested.connect(self.close_dataset)
         self.plot_setup.changed.connect(self._update_figure)
         self.detail.figure.exportRequested.connect(self.export_figure_script)
+        self.detail.figure.exportApiRequested.connect(self.export_api_script)
         self.detail.figure.options_handler = lambda: self._update_figure(redraw=True)
         self.detail.figure.helpRequested.connect(self.show_help)
         self.plot_setup.helpRequested.connect(self.show_help)
@@ -137,6 +140,12 @@ class MainWindow(QMainWindow):
         self.act_pickle.toggled.connect(self._on_pickle_toggled)
         self.act_export = act("&Export figure as Python script…", self.export_figure_script,
                               QKeySequence("Ctrl+E"), "Save a standalone script that draws the current figure")
+        self.act_export_api = act("Export as NPY Viewer &script…", self.export_api_script,
+                                  QKeySequence("Ctrl+Shift+E"),
+                                  "Save a Python script that uses npyviewer: the files as you opened them (folders "
+                                  "stay folders), the plot setup and the figure - to extend with your own code")
+        self.act_scripting = act("Use in Python scripts && &notebooks…", self.open_scripting, None,
+                                 "How to use NPY Viewer from your own scripts, VS Code and Jupyter notebooks")
         self.act_settings = act("&Settings…", self.open_settings)
         self.act_quit = act("&Quit", self.close, QKeySequence("Ctrl+Q"))
         self.act_save_figure = act("&Save figure as…", self.save_figure_as, QKeySequence("Ctrl+Shift+S"),
@@ -156,7 +165,8 @@ class MainWindow(QMainWindow):
 
         file_menu = self.menuBar().addMenu("&File")
         for a in (self.act_open, self.act_add, self.act_folder, self.act_add_folder, None, self.act_reload,
-                  self.act_close_all, None, self.act_export, None, self.act_settings, None, self.act_quit):
+                  self.act_close_all, None, self.act_export, self.act_export_api, None, self.act_settings, None,
+                  self.act_quit):
             file_menu.addSeparator() if a is None else file_menu.addAction(a)
 
         self.figures_menu = self.menuBar().addMenu("F&igures")
@@ -168,6 +178,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.act_user_functions)
         tools_menu.addAction(self.act_group_params)
         tools_menu.addAction(self.act_packages)
+        tools_menu.addAction(self.act_scripting)
 
         help_menu = self.menuBar().addMenu("&Help")
         self.act_help.setText("&User guide")
@@ -261,7 +272,7 @@ class MainWindow(QMainWindow):
         if folders:
             files = self._files_from_folders(folders)
             if files:
-                self.open_files(files, replace=replace)
+                self.open_files(files, replace=replace, source=self._folder_source)
 
     def _choose_folders(self, title: str) -> list[Path]:
         """Folder dialog that allows selecting several folders.
@@ -286,6 +297,7 @@ class MainWindow(QMainWindow):
         if everything is None:
             return []
         everything = list(dict.fromkeys(everything))  # nested selections give duplicates
+        self._folder_source = {"folders": [str(f) for f in folders], "recursive": False}
         top = set(folders)
         direct = [p for p in everything if p.parent in top]
         nested = len(everything) - len(direct)
@@ -296,6 +308,7 @@ class MainWindow(QMainWindow):
             return direct
         subfolders = len({p.parent for p in everything} - set(folders))
         choice = self._ask_subfolders(folders, len(direct), nested, subfolders)
+        self._folder_source["recursive"] = choice == "all"
         return {"direct": direct, "all": everything}.get(choice, [])
 
     def _scan_in_background(self, folders: list[Path]) -> list[Path] | None:
@@ -372,7 +385,9 @@ class MainWindow(QMainWindow):
     def open_file(self, path) -> None:
         self.open_files([path])
 
-    def open_files(self, paths, replace: bool = True) -> None:
+    def open_files(self, paths, replace: bool = True, source=None) -> None:
+        """source: how the files were chosen, for File -> Export as NPY Viewer script:
+        {"folders": [...], "recursive": bool} or {"paths": [...]} (default), or a list of them."""
         paths = [Path(p) for p in paths]
         if not replace:
             already = {d.path.resolve() for d in self.datasets}
@@ -387,6 +402,8 @@ class MainWindow(QMainWindow):
                 self.tree.clear_datasets()
                 self.current = None
                 self.evaluator.forget()
+                self.sources = []
+            self._note_sources(source, paths, new)
             expand = len(self.datasets) + len(new) == 1
             self.datasets.extend(new)
             self.tree.add_datasets(new, expand=expand, progress=self._pump_busy)
@@ -400,6 +417,32 @@ class MainWindow(QMainWindow):
         finally:
             self._done_busy()
         self._update_figure()
+
+    def _note_sources(self, source, paths, new) -> None:
+        """Remember how files were opened (folders stay folders in an exported script)."""
+        loaded = {str(d.path) for d in new}
+        if not loaded:
+            return
+        sources = source if isinstance(source, list) else [source] if source else []
+        claimed = set()
+        out = []
+        for src in sources:
+            src = dict(src)
+            if src.get("folders"):
+                tops = [Path(f) for f in src["folders"]]
+                mine = [str(p) for p in paths if str(p) in loaded and any(
+                    p.parent == t or (src.get("recursive") and t in p.parents) for t in tops)]
+            else:
+                mine = [str(p) for p in src.get("paths", []) if str(p) in loaded]
+                src["paths"] = mine
+            src["files"] = mine
+            claimed |= set(mine)
+            if mine:
+                out.append(src)
+        rest = [str(p) for p in paths if str(p) in loaded and str(p) not in claimed]
+        if rest:
+            out.append({"paths": rest, "files": rest})
+        self.sources = getattr(self, "sources", []) + out
 
     def reload(self) -> None:
         if not self.datasets:
@@ -431,6 +474,12 @@ class MainWindow(QMainWindow):
     def close_dataset(self, ds: Dataset) -> None:
         if ds in self.datasets:
             self.datasets.remove(ds)
+            gone = str(ds.path)
+            for src in self.sources:  # a file chosen one by one and closed again: not in an exported script
+                if not src.get("folders") and gone in src.get("paths", []):
+                    src["paths"] = [p for p in src["paths"] if p != gone]
+                    src["files"] = [p for p in src.get("files", []) if p != gone]
+            self.sources = [src for src in self.sources if src.get("folders") or src.get("paths")]
             self.evaluator.forget()  # frees the closed file's rows (the rest is recomputed)
             self.tree.remove_dataset(ds)
             self._relabel()
@@ -443,6 +492,7 @@ class MainWindow(QMainWindow):
             self._update_figure()
 
     def close_all(self) -> None:
+        self.sources = []
         self.evaluator.forget()
         self.datasets = []
         self.current = None
@@ -651,7 +701,8 @@ class MainWindow(QMainWindow):
         self._agg_task = None
         self._want_redraw = self._want_redraw or redraw
         # all loaded files are computed (ticking only selects rows); fmean & co. use the ticked ones
-        self._job = self.evaluator.start(variables, list(self.datasets), prune=True, population=included)
+        self._job = self.evaluator.start(variables, list(self.datasets), prune=True, population=included,
+                                         **self._memory_policy(variables, cur))
         self._job_meta = (included, cur, time.perf_counter())
         self._job_applied = False
         # small computations: wait a moment and update at once (no flicker); longer
@@ -748,16 +799,66 @@ class MainWindow(QMainWindow):
         if self._agg_task is not None:
             self._agg_task["cancel"] = True
 
+    def _memory_policy(self, variables, cur) -> dict:
+        """want / keep / peek for the evaluation (Settings -> Memory)."""
+        from .plotspec import used_names
+        used = used_names(variables, self.detail.figure.layout)
+        return {"want": used if self.settings.lazy_compute else None,
+                "keep": None if self.settings.keep_intermediates else used,
+                "peek": cur}
+
     def _apply_job(self) -> None:
         job = self._job
         included, cur, _ = self._job_meta
         current_values = job.values(cur) if cur is not None else evaluate_all(job.public_variables, None)
         all_results = [(d.label, job.values(d)) for d in included]
         self.plot_setup.show_results(current_values, all_results)
+        self._preview_current(job, cur, current_values, all_results)
         if getattr(self, "_group_params", None) is not None and self._group_params.isVisible():
             self._group_params.refresh(job.group_parameters())
         if self._want_redraw:
             self._start_figure_phase(job, included, all_results)
+
+    def _preview_current(self, job, cur, current_values, all_results) -> None:
+        """Variables not computed for all files (not used by the figure) or not kept: their
+        value for the selected file, for the Result column - computed for that file alone
+        (not for ones that take all files, fmean & co.)."""
+        from .evaluation import NotComputed, NotKept
+        missing = [n for n, v in current_values.items() if isinstance(v, (NotComputed, NotKept))]
+        if cur is None or not missing:
+            return
+        variables = list(job.public_variables)
+        by_name = {v.name: v for v in variables}
+        memo: dict = {}
+
+        def over_files(name, seen=()):
+            if name in memo:
+                return memo[name]
+            v = by_name.get(name)
+            out = False
+            if v is not None and v.is_expr and name not in seen:
+                out = fileagg.uses_file_functions(v.expr) or any(
+                    over_files(n, seen + (name,)) for n in expression_names(v.expr) if n in by_name)
+            memo[name] = out
+            return out
+        wanted = [n for n in missing if not over_files(n)]
+        if not wanted:
+            return
+        # (keeps what it uses: one file's values are small; dropped with the next figure update)
+        preview = self.evaluator.start(variables, [cur], population=[cur], want=wanted)
+
+        def poll():
+            if self._job is not job:
+                return  # outdated
+            if not preview.finished.is_set():
+                QTimer.singleShot(40, poll)
+                return
+            values = dict(current_values)
+            got = preview.values(cur)
+            for n in wanted:
+                values[n] = got.get(n, values[n])
+            self.plot_setup.show_results(values, all_results)
+        QTimer.singleShot(0, poll)
 
     # ------------------------------------------------- drawing
     def _start_figure_phase(self, job, included, all_results) -> None:
@@ -772,7 +873,9 @@ class MainWindow(QMainWindow):
 
     def _compute_now(self, variables, datasets) -> list[tuple[str, dict]]:
         """Values for these files right away (uses and fills the cache)."""
-        job = self.evaluator.compute(variables, datasets)
+        policy = self._memory_policy(variables, None)
+        job = self.evaluator.start(variables, datasets, want=policy["want"], keep=policy["keep"])
+        job.finished.wait()
         return [(d.label, job.values(d)) for d in datasets]
 
     def _try_expression(self, upto, expr: str):
@@ -810,6 +913,50 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not save", f"{path}\n\n{e}")
             return
         self.statusBar().showMessage(f"Exported figure script to {path}", 8000)
+
+    def export_api_script(self) -> None:
+        """The current state as a script that uses npyviewer (scriptgen.py)."""
+        from .render import page_size_cm
+        from .scriptgen import api_script
+        included = [d for d in self.datasets if d.enabled]
+        if not included:
+            QMessageBox.information(self, "Nothing to export", "Open some files first.")
+            return
+        first = included[0].path
+        default = first.parent / f"{first.parent.name or 'npyviewer'}_script.py"
+        path, _ = QFileDialog.getSaveFileName(self, "Export as NPY Viewer script", str(default),
+                                              "Python script (*.py)")
+        if not path:
+            return
+        fv = self.detail.figure
+        opts = fv.options()
+        size = None
+        if page_size_cm(opts) is None:  # the window's size (Auto: the size it grew to)
+            wi, hi = fv.figure.get_size_inches()
+            size = (wi * 2.54, hi * 2.54)
+        load_kw = {}
+        if any(d.pickled for d in self.datasets) or self.settings.allow_pickle:
+            load_kw["allow_pickle"] = True
+        if self.settings.encoding != "ASCII":
+            load_kw["encoding"] = self.settings.encoding
+        if self.settings.mmap:
+            load_kw["mmap"] = True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            name = self.figures.find_same(self._current_figure()) or ""
+            text = api_script(self.sources, [d.path for d in self.datasets], [d.path for d in included],
+                              self.plot_setup.vars, fv.options_dict(), size, load_kw, figure_name=name)
+            Path(path).write_text(text, encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 - say what went wrong instead of nothing
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Could not export the script", f"{path}\n\n{type(e).__name__}: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Exported NPY Viewer script to {path}", 8000)
+
+    def open_scripting(self) -> None:
+        from .widgets.scripting_dialog import ScriptingDialog
+        ScriptingDialog(self).exec()
 
     # ------------------------------------------------------- saved figures
     def _current_figure(self) -> dict:
@@ -939,8 +1086,13 @@ class MainWindow(QMainWindow):
         self.act_pickle.blockSignals(False)
         # reload only if something that affects loading or display changed
         if replace(self.settings, load_threads=old.load_threads, remember_plot=old.remember_plot,
-                   compute_threads=old.compute_threads, compute_processes=old.compute_processes) != old:
+                   compute_threads=old.compute_threads, compute_processes=old.compute_processes,
+                   lazy_compute=old.lazy_compute, keep_intermediates=old.keep_intermediates,
+                   script_progress=old.script_progress) != old:
             self.reload()
+        elif (old.lazy_compute, old.keep_intermediates) != (self.settings.lazy_compute,
+                                                             self.settings.keep_intermediates):
+            self._update_figure(redraw=False)
 
     # --------------------------------------------------------- drag & drop
     def dragEnterEvent(self, event) -> None:
@@ -951,10 +1103,14 @@ class MainWindow(QMainWindow):
         dropped = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
         folders = [p for p in dropped if p.is_dir()]
         paths = [p for p in dropped if p.is_file()]
+        sources = [{"paths": [str(p) for p in paths]}] if paths else []
         if folders:
-            paths += self._files_from_folders(folders)  # one question for all dropped folders
+            found = self._files_from_folders(folders)  # one question for all dropped folders
+            if found:
+                sources.append(self._folder_source)
+            paths += found
         if paths:
-            self.open_files(paths, replace=False)  # dropping adds to the open files
+            self.open_files(paths, replace=False, source=sources)  # dropping adds to the open files
 
     # -------------------------------------------------------- window state
     def _restore_window_state(self) -> None:

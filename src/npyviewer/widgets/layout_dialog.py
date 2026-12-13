@@ -18,6 +18,14 @@ COLUMNS = [  # (property, header, kind, tooltip)
     ("title", "Title", "text", "Title above the subplot"),
     ("xlabel", "X label", "text", "Instead of the X variable's name"),
     ("ylabel", "Y label", "text", "Instead of the variables' names"),
+    ("lines", "Lines", "text", "Lines over the subplot, separated by ';':\n"
+     "  x = 5   vertical (also a list: x = [1, 2], or a variable: x = f0)\n"
+     "  y = 0   horizontal\n"
+     "  line(x0, y0, x1, y1)  endless line through two points;  slope(x0, y0, m)\n"
+     "  seg(x0, y0, x1, y1)  a segment;  xspan(x0, x1) / yspan(y0, y1)  a shaded band\n"
+     "Optional style in brackets and a legend label in quotes:  x = f0 [C3--] \"resonance\"\n"
+     "Variables with one value for the subplot's files (gparam, fmean per group, ...) give\n"
+     "that value - in a copy per group, the group's; a number per file: a line at each value."),
     ("xmin", "X min", "num", "Empty: automatic"),
     ("xmax", "X max", "num", "Empty: automatic"),
     ("ymin", "Y min", "num", "Empty: automatic"),

@@ -147,6 +147,21 @@ def file_namespace(data: Any) -> dict:
     return ns
 
 
+class NotComputed(Exception):
+    """A variable the figure does not use: not computed (Settings -> Compute only what the figure uses)."""
+
+    def __init__(self, msg="not used by the figure - not computed"):
+        super().__init__(msg)
+
+
+class NotKept(Exception):
+    """An intermediate result: computed, used, then dropped to save memory
+    (Settings -> Keep intermediate results)."""
+
+    def __init__(self, msg="only used to compute other variables - not kept in memory"):
+        super().__init__(msg)
+
+
 class Cancelled(Exception):
     """Raised inside background work when it was cancelled."""
 
@@ -248,6 +263,7 @@ class Store:
 
     def __init__(self):
         self.columns: dict[tuple, Column] = {}
+        self.weak: dict[tuple, tuple] = {}  # soften(): results held only while someone else holds them
         self.remembered: OrderedDict = OrderedDict()
         self.remember_sigs: set = set()
         self.lock = threading.Lock()
@@ -258,7 +274,31 @@ class Store:
             if col is None and sig in self.remembered:
                 col = self.remembered[sig]
                 self.remembered.move_to_end(sig)
+            if col is None and sig in self.weak:
+                ref, files, fp, pytype, kind, info = self.weak[sig]
+                value = ref()
+                if value is None:  # nobody holds it any more: computed again when needed
+                    del self.weak[sig]
+                else:
+                    col = Column(files, fp, stack=value, pytype=pytype) if kind == "stack" else \
+                        Column(files, fp, shared=value)
+                    col.group_info = info
             return col
+
+    def soften(self) -> None:
+        """Keep the results only as long as something else holds them (an array a script
+        got from Session[name], a figure): then they are used again, otherwise they are
+        freed and computed again when needed. Lists of values (not arrays) are dropped."""
+        import weakref
+        with self.lock:
+            for sig, col in list(self.columns.items()):
+                del self.columns[sig]
+                value = col.stack if col.kind == "stack" else col.shared if col.kind == "shared" else None
+                if isinstance(value, np.ndarray):
+                    self.weak[sig] = (weakref.ref(value), col.files, col.fp, col.pytype, col.kind,
+                                      col.group_info)
+            for sig in [k for k, v in self.weak.items() if v[0]() is None]:
+                del self.weak[sig]
 
     def put(self, sig, col: Column) -> None:
         with self.lock:
@@ -267,6 +307,7 @@ class Store:
     def drop(self, sig) -> None:
         with self.lock:
             self.columns.pop(sig, None)
+            self.weak.pop(sig, None)
 
     def keep_only(self, sigs, remember) -> None:
         """Forget columns no current variable uses (remembered ones are moved aside)."""
@@ -288,6 +329,7 @@ class Store:
     def clear(self) -> None:
         with self.lock:
             self.columns.clear()
+            self.weak.clear()
             self.remembered.clear()
 
 
@@ -298,7 +340,12 @@ _JOB_IDS = itertools.count(1)
 class Job:
     """One request: the columns of some variables for some files."""
 
-    def __init__(self, variables: list[Variable], datasets: list, prune: bool = False, population=None):
+    def __init__(self, variables: list[Variable], datasets: list, prune: bool = False, population=None,
+                 want=None, keep=None, peek=None):
+        """want: names of the variables needed (others are not computed unless these use them;
+        None: all). keep: names whose results are kept afterwards (the others are dropped as
+        soon as nothing in this job needs them any more; None: all). peek: a file whose values
+        of dropped variables are remembered (for the plot setup's Result column)."""
         self.prune = prune  # make this the current setup (figure jobs only)
         self.public_variables = list(variables)
         self.datasets = list(datasets)
@@ -311,6 +358,21 @@ class Job:
         self.deps = dependencies(self.variables, self.aggs)
         self.public_index = [k for k in range(len(self.variables)) if k in public]
         self.public_sigs = [self.sigs[k] for k in self.public_index]
+        by_name = {v.name: k for v, k in zip(self.public_variables, self.public_index)}
+        self.want_idx = (set(self.public_index) if want is None else
+                         {by_name[n] for n in want if n in by_name})
+        # the Group parameters window needs the groups of every gparam(...)
+        self.want_idx |= {i for i, a in self.aggs.items() if a.how == "param"}
+        self.keep_idx = None if keep is None else (
+            {by_name[n] for n in keep if n in by_name} | {i for i, a in self.aggs.items() if a.how == "param"})
+        if self.keep_idx is not None:  # items of the files: no memory of their own (views of the loaded data)
+            self.keep_idx |= {i for i, v in enumerate(self.variables) if not v.is_expr and i not in self.aggs}
+        self.keep_sigs = None if self.keep_idx is None else {self.sigs[i] for i in self.keep_idx}
+        self.peek = peek
+        self.peeked: dict[int, Any] = {}
+        self.skipped: set[int] = set()   # not computed (not wanted)
+        self.released: set[int] = set()  # computed, then dropped (not kept)
+        self.pending: set[int] = set()   # still to compute
         self.columns: dict[int, Column] = {}
         self.total = 0
         self.done = 0
@@ -346,7 +408,16 @@ class Job:
         for v, k in zip(self.public_variables, self.public_index):
             col = self.columns.get(k)
             value = col.value_for(ds) if col is not None else _MISSING
-            out[v.name] = KeyError("not computed") if value is _MISSING else value
+            if value is _MISSING:
+                if k in self.peeked and ds is self.peek:
+                    value = self.peeked[k]
+                elif k in self.released:
+                    value = NotKept()
+                elif k in self.skipped:
+                    value = NotComputed()
+                else:
+                    value = KeyError("not computed")
+            out[v.name] = value
         return out
 
     def group_parameters(self) -> dict[str, dict]:
@@ -546,14 +617,15 @@ class Evaluator:
 
     # ------------------------------------------------------------------ jobs
     def start(self, variables: list[Variable], datasets: list, prune: bool = False,
-              population: list | None = None) -> Job:
+              population: list | None = None, want=None, keep=None, peek=None) -> Job:
         """Start computing what is missing; returns at once (job.is_finished tells).
 
         datasets: the files to compute (the figure passes all loaded files).
         population: the files fmean & co. are taken over (default: datasets).
         prune: this is the current setup - forget results no variable of it uses.
+        want / keep / peek: see Job (lazy evaluation, dropping intermediate results).
         """
-        job = Job(variables, datasets, prune, population)
+        job = Job(variables, datasets, prune, population, want=want, keep=keep, peek=peek)
         job.workers = self.workers
         missing = {}
         for i, sig in enumerate(job.sigs):
@@ -563,11 +635,14 @@ class Evaluator:
             else:
                 index = col.index() if col is not None else {}
                 missing[i] = [ds for ds in job.datasets if id(ds) not in index]
-        # the arguments of fmean & co. are only needed if their aggregate is missing
+        # only what is wanted, and what that needs (e.g. the arguments of fmean & co. only if
+        # their aggregate is missing; variables the figure does not use: not at all)
         for j in sorted(missing, reverse=True):
-            if fileagg.is_hidden(job.variables[j].name) and j not in job.aggs and not any(
-                    j in job.deps[k] for k in missing if k != j):
-                del missing[j]
+            if j in job.want_idx or any(j in job.deps[k] for k in missing if k != j):
+                continue
+            del missing[j]
+            job.skipped.add(j)
+        job.pending = set(missing)
         job.total = sum(len(f) for f in missing.values())
         if job.total == 0:
             self._finish(job)
@@ -666,6 +741,9 @@ class Evaluator:
                 if job.cancelled:
                     break
                 self._run_stage(job, stage)
+                job.pending -= {i for i, _ in stage}
+                if job.keep_idx is not None and not job.cancelled:
+                    self._release(job)
         except Exception as e:  # noqa: BLE001 - a bug must not leave the job hanging
             import traceback
             traceback.print_exc()
@@ -769,10 +847,28 @@ class Evaluator:
             return
         job.modes[name] = mode
 
+    def _release(self, job: Job) -> None:
+        """Drop results nothing in this job needs any more and that are not to be kept
+        (intermediate variables): memory instead of time (they are computed again if needed)."""
+        for i in list(job.columns):
+            if i in job.keep_idx or any(i in job.deps[k] for k in job.pending):
+                continue
+            col = job.columns.pop(i)
+            if job.peek is not None and i in job.public_index:
+                value = col.value_for(job.peek)
+                if value is not _MISSING:
+                    job.peeked[i] = value
+            job.released.add(i)
+            if job.sigs[i] not in job.keep_sigs:
+                self.store.drop(job.sigs[i])
+
     def _finish(self, job: Job) -> None:
+        if job.keep_idx is not None and not job.cancelled:
+            self._release(job)  # (also results that were already there)
         if job.prune and not job.cancelled:
             remember = {sig for v, sig in zip(job.variables, job.sigs) if getattr(v, "remember", False)}
-            self.store.keep_only(set(job.sigs), remember)
+            sigs = set(job.sigs) if job.keep_sigs is None else set(job.keep_sigs)
+            self.store.keep_only(sigs, remember)
         job.finished_at = time.perf_counter()
         job.finished.set()
 

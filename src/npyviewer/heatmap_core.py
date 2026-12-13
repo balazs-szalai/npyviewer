@@ -213,7 +213,19 @@ def known_rows_view(rows):
 def stack_rows(rows):
     """Rows as one array with an extra first axis - without copying if possible."""
     view = rows_view(rows)
-    return view if view is not None else np.stack(rows)
+    if view is not None:
+        return view
+    first = np.asarray(rows[0])
+    if first.dtype.kind in "biufc" and len(rows) * first.nbytes >= (1 << 20):
+        try:  # large: in shared memory, so helper processes (drawing, computing) read it in place
+            from . import shm
+            out = shm.empty((len(rows),) + first.shape, first.dtype)
+            for k, r in enumerate(rows):
+                out[k] = r
+            return out
+        except ImportError:  # (copied into an exported script: no npyviewer there)
+            pass
+    return np.stack(rows)
 
 
 def _block_stats(block):

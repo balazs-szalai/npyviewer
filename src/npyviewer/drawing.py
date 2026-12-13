@@ -239,6 +239,8 @@ class LinesLayer:
     or resizing the figure view asks for a new one (until then the old one is shown).
     """
 
+    what = "lines"
+
     def __init__(self, ax, xm, rows, ragged, colors, lw=None, ls="-", alpha=None):
         from matplotlib.colors import to_rgba_array
         from matplotlib.image import AxesImage
@@ -364,6 +366,135 @@ class LinesLayer:
         else:
             add_rows(self.ax, [x for x, _ in self.ragged], [y for _, y in self.ragged], self.colors,
                      lw=self.lw, ls=self.ls, alpha=self.alpha)
+
+
+class MeshLayer:
+    """A large heatmap shown as an image that the helper processes draw (rasterize.py),
+    in strips on several cores and only at the axes' resolution: with dozens of big
+    heatmaps the figure is drawn on all cores instead of one, and zooming / panning
+    re-draws just this image (until then the old one is shown, stretched)."""
+
+    what = "heatmaps"
+
+    def __init__(self, ax, Z, X, Y, cmap, norm, equal=False, logy=False, logx=False, duplicates="split"):
+        from matplotlib.image import AxesImage
+        from . import shm
+        self.ax = ax
+        Z = np.asarray(Z, dtype=float)
+        self.Z = Z if shm.describe(Z) is not None else _shared_copy(Z)
+        self.X = X if np.ndim(X) == 1 else (X if shm.describe(np.asarray(X)) is not None else _shared_copy(X))
+        self.Y = Y if np.ndim(Y) == 1 else (Y if shm.describe(np.asarray(Y)) is not None else _shared_copy(Y))
+        self.cmap, self.norm = cmap, norm
+        self.opts = dict(equal=equal, logy=logy, logx=logx, duplicates=duplicates)
+        self.target = self.pending_target = None
+        self.request = None
+        self.failed = False
+        x0, x1, y0, y1 = _mesh_extent(X, Y, Z.shape, logy)
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y0, y1)
+        self.image = AxesImage(ax, interpolation="nearest", origin="upper", zorder=1)
+        self.image.set_data(np.zeros((1, 1, 4), dtype=np.uint8))
+        self.image._extent = (x0, x1, y0, y1)
+        self.image.set_visible(False)
+        ax.add_image(self.image)
+        layers = getattr(ax, "_npyviewer_layers", None)
+        if layers is None:
+            layers = ax._npyviewer_layers = []
+        layers.append(self)
+
+    count = 1
+
+    def wanted(self):
+        bbox = self.ax.get_window_extent()
+        return (max(1, int(round(bbox.width))), max(1, int(round(bbox.height))),
+                float(self.ax.figure.dpi), tuple(self.ax.get_xlim()), tuple(self.ax.get_ylim()))
+
+    def start(self, target) -> None:
+        from . import rasterize, shm
+        self.cancel()
+        w, h, dpi, xlim, ylim = target
+        self.pending_target = target
+        desc = shm.describe
+
+        def ref(a):
+            return desc(np.asarray(a)) if np.ndim(a) == 2 else np.asarray(a, dtype=float)
+        try:
+            self.request = rasterize.MeshRequest(desc(self.Z), ref(self.X), ref(self.Y), self.cmap, self.norm,
+                                                 w, h, dpi, xlim, ylim, **self.opts)
+        except Exception as e:  # noqa: BLE001 - poll() falls back to drawing it here
+            self.request = _Failed(e)
+
+    def cancel(self) -> None:
+        if self.request is not None:
+            self.request.cancel()
+        self.request, self.pending_target = None, None
+
+    def poll(self) -> bool:
+        req = self.request
+        if req is None or not req.done():
+            return False
+        self.request = None
+        if req.cancelled:
+            return False
+        try:
+            image = req.result()
+        except Exception:  # noqa: BLE001
+            self.failed = True
+            self._draw_directly()
+            return True
+        _w, _h, _dpi, xlim, ylim = self.pending_target
+        self.image.set_data(image)
+        self.image._extent = (xlim[0], xlim[1], ylim[0], ylim[1])
+        self.image.set_visible(True)
+        self.image.stale = True
+        self.target, self.pending_target = self.pending_target, None
+        return True
+
+    def _draw_directly(self) -> None:
+        from . import heatmap_core
+        self.image.remove()
+        self.ax._npyviewer_layers.remove(self)
+        Z, X, Y = np.asarray(self.Z), self.X, self.Y
+        if np.ndim(X) == 1 and np.ndim(Y) == 1:
+            heatmap_core.heatmap(self.ax, [np.asarray(X)] * len(Z), list(Z), np.asarray(Y), equal_height=self.opts["equal"],
+                                 log=self.opts["logy"], duplicates=self.opts["duplicates"], cmap=self.cmap, norm=self.norm)
+        else:
+            Xb = np.broadcast_to(X, Z.shape) if np.ndim(X) == 1 else np.asarray(X)
+            Yb = np.broadcast_to(np.asarray(Y)[:, None], Z.shape) if np.ndim(Y) == 1 else np.asarray(Y)
+            self.ax.pcolormesh(Xb, Yb, Z, shading="nearest", cmap=self.cmap, norm=self.norm, rasterized=True)
+
+
+def _shared_copy(a):
+    from . import shm
+    a = np.asarray(a, dtype=float)
+    out = shm.empty(a.shape, a.dtype, force=True)
+    out[...] = a
+    return out
+
+
+def _mesh_extent(X, Y, shape, logy):
+    """Data limits of a heatmap: the outer cell edges."""
+    from . import heatmap_core
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        if np.ndim(X) == 1:
+            ex = heatmap_core.edges(np.unique(np.asarray(X, dtype=float)))
+            x0, x1 = float(ex[0]), float(ex[-1])
+        else:
+            x0, x1 = float(np.nanmin(X)), float(np.nanmax(X))
+        if np.ndim(Y) == 1:
+            u = np.unique(np.asarray(Y, dtype=float))
+            ey = heatmap_core.edges(np.log10(u)) if logy and np.all(u > 0) else heatmap_core.edges(u)
+            y0, y1 = float(ey[0]), float(ey[-1])
+            if logy and np.all(u > 0):
+                y0, y1 = 10 ** y0, 10 ** y1
+        else:
+            y0, y1 = float(np.nanmin(Y)), float(np.nanmax(Y))
+    if not x1 > x0:
+        x0, x1 = x0 - 0.5, x0 + 0.5
+    if not y1 > y0:
+        y0, y1 = y0 - 0.5, y0 + 0.5
+    return x0, x1, y0, y1
 
 
 class _Preparing:

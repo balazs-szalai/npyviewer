@@ -21,7 +21,8 @@ from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpecFromSubplotSpec
 
 from . import heatmap_core
-from .plotspec import HEATMAPS, Variable
+from . import overlays
+from .plotspec import HEATMAPS, MARKS, Variable
 
 STYLES = {
     "Lines": dict(ls="-"),
@@ -69,7 +70,8 @@ def apply_text_and_spacing(fig, opts) -> None:
             if t is fig.patch:
                 continue
             t.set_fontsize(t.get_fontsize() * factor)
-        for ax in fig.axes:  # tick labels are made while drawing: their size as a setting
+        from .textfit import all_axes
+        for ax in all_axes(fig):  # tick labels are made while drawing: their size as a setting
             labelsize = 10.0 * factor
             ax.tick_params(labelsize=labelsize)
             ax.xaxis.offsetText.set_fontsize(labelsize)
@@ -344,7 +346,7 @@ def coordinates(name: str, results: Results, nr: int, nc: int):
     if len(values) != nr or first.size != nc:
         return "error", (f"{name}: differs between files, but the heatmap has {nr} rows of {nc} "
                          f"(not one row of {first.size} per file)")
-    return "2d", stack.astype(float)
+    return "2d", stack.astype(float, copy=False)  # (rows of the shared stack: helpers read it in place)
 
 
 def _reduce_mesh(Z, X, Y, max_rows: int = 1500, max_cols: int = 2000):
@@ -363,20 +365,31 @@ def _reduce_mesh(Z, X, Y, max_rows: int = 1500, max_cols: int = 2000):
 
 
 def _colorbar_beside(fig, ax, mappable, label, extra_axes=()):
-    """A colour bar right of ax; in a nested layout in a slot of its own (matplotlib's
-    constrained layout misplaces fig.colorbar(ax=...) there)."""
-    cax = getattr(ax, "_npyviewer_cax", None)
-    spec = ax.get_subplotspec()
-    if cax is None and not extra_axes and spec is not None and isinstance(spec.get_gridspec(), GridSpecFromSubplotSpec):
-        sub = spec.subgridspec(1, 2, width_ratios=[20, 1], wspace=0.02)
-        ax.set_subplotspec(sub[0, 0])
-        cax = ax._npyviewer_cax = fig.add_subplot(sub[0, 1])
-    if cax is not None:
-        return fig.colorbar(mappable, cax=cax, label=label)
-    return fig.colorbar(mappable, ax=[ax, *extra_axes] if extra_axes else ax, label=label)
+    """A colour bar right of ax, as a child of ax with a fixed width in inches. The layout
+    reserves its room without a grid cell of its own - a grid cell per colour bar makes
+    matplotlib's constrained layout much slower with many heatmaps (and misplaces
+    fig.colorbar(ax=...) in nested grids)."""
+    if extra_axes:  # heatmap + projections: beside the right projection too
+        return fig.colorbar(mappable, ax=[ax, *extra_axes], label=label)
+    from matplotlib.transforms import Bbox
+    cax = ax.inset_axes([1.02, 0.0, 0.04, 1.0])
+
+    def beside(_cax, _renderer, ax=ax):
+        box = ax.get_position(original=False)
+        width_in = max(fig.get_figwidth(), 0.5)
+        return Bbox.from_bounds(box.x1 + 0.07 / width_in, box.y0, 0.11 / width_in, box.height)
+    cax.set_axes_locator(beside)
+    ax._npyviewer_cax = cax
+    return fig.colorbar(mappable, cax=cax, label=label)
 
 
-def _plot_heatmap(fig, ax, var, results, xvar, opts) -> list[str]:
+# larger heatmaps are drawn by the helper processes (drawing.MeshLayer): cells per heatmap, for
+# rows on one x grid (an image - cheap) and for a position per point (a mesh - every cell a polygon)
+MESH_LAYER_CELLS = 100_000
+MESH_LAYER_CELLS_2D = 20_000
+
+
+def _plot_heatmap(fig, ax, var, results, xvar, opts, layers: bool = False) -> list[str]:
     """One 2-D array (heat_value) as a heatmap. x: the subplot's X - one value per column,
     or a position for every point; y: var.heat_y likewise (empty: the row number).
     1-D positions on both axes: rows as strips (Heatmap rows / Same y options); any
@@ -415,7 +428,15 @@ def _plot_heatmap(fig, ax, var, results, xvar, opts) -> list[str]:
     vmin, vmax = _limits(Z, opts.robust, opts.log_color)
     norm = LogNorm(vmin, vmax) if opts.log_color else Normalize(vmin, vmax)
     log_y = opts.logy and bool(source) and bool(np.all(np.asarray(Y) > 0))
-    if xk == "1d" and yk == "1d":
+    limit = MESH_LAYER_CELLS if (xk == "1d" and yk == "1d") else MESH_LAYER_CELLS_2D
+    if layers and Z.size > limit and bool(np.isfinite(X).all()) and bool(np.isfinite(Y).all()):
+        from .drawing import MeshLayer
+        if log_y:
+            ax.set_yscale("log")
+        MeshLayer(ax, Z, X, Y, cmap, norm, equal=opts.heat_rows == "Equal height" and bool(source),
+                  logy=log_y, duplicates=HEAT_DUPLICATE_MODES.get(opts.heat_duplicates, "split"))
+        mesh = ScalarMappable(norm=norm, cmap=cmap)
+    elif xk == "1d" and yk == "1d":
         rows = list(Z)
         mesh = heatmap_core.heatmap(ax, [X] * nr, rows, Y, equal_height=opts.heat_rows == "Equal height" and bool(source),
                                     log=log_y, duplicates=HEAT_DUPLICATE_MODES.get(opts.heat_duplicates, "split"),
@@ -704,10 +725,14 @@ def _draw_core(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
     results, nfiles, opts, style = ctx.results, ctx.nfiles, ctx.opts, ctx.style
     fvar, fvals, colors = ctx.fvar, ctx.fvals, ctx.colors
     errors: list[str] = []
+    marks = [v for v in members if v.display in MARKS]
+    members = [v for v in members if v.display not in MARKS]
+    for k, var in enumerate(marks):
+        errors += _draw_marks(ax, var, results, colors, vi0 + len(members) + k)
     heat = [v for v in members if heat_value(v, results)[0] is not None]
     lines = [v for v in members if v not in heat]
     if heat:
-        errors += _plot_heatmap(fig, ax, heat[0], results, xvar, opts)
+        errors += _plot_heatmap(fig, ax, heat[0], results, xvar, opts, layers=getattr(ctx, "layers", False))
         errors += [f"{v.name}: only one heatmap per subplot" for v in heat[1:]]
     for k, var in enumerate(lines):
         vi = vi0 + k
@@ -752,6 +777,49 @@ def _draw_core(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{var.name} [{label}]: {e}" if nfiles > 1 else f"{var.name}: {e}")
     return heat, lines, errors
+
+
+def _overlay_lookup(name: str, results: Results):
+    """A variable's value for overlay lines (overlays.py) from these files' results."""
+    if not results or name not in results[0][1]:
+        raise KeyError(name)
+    return overlays.overlay_values([values.get(name) for _, values in results])
+
+
+def _draw_marks(ax, var, results: Results, colors, vi: int) -> list[str]:
+    """Style "Vertical / Horizontal lines": a line at each value of the variable (a number or
+    numbers per file; the same for all files: drawn once)."""
+    vals = [values.get(var.name) for _, values in results]
+    bad = [v for v in vals if isinstance(v, Exception)]
+    good = [(k, v) for k, v in enumerate(vals) if v is not None and not isinstance(v, Exception)]
+    if not good:
+        return [f"{var.name}: {_err(bad[0])}" if bad else f"{var.name}: no value"]
+    try:
+        first = np.asarray(good[0][1])
+        same = all(v is good[0][1] or np.array_equal(np.asarray(v), first) for _, v in good[1:])
+        pos, cols, seen = [], [], set()
+        for k, v in (good[:1] if same else good):
+            a = np.asarray(v)
+            if a.dtype.kind not in "biuf":
+                raise ValueError(f"not a number (dtype {a.dtype})")
+            for x in np.ravel(a.astype(float)):
+                if np.isfinite(x) and x not in seen:
+                    seen.add(x)
+                    pos.append(x)
+                    cols.append(f"C{vi % 10}" if same or k >= len(colors) else colors[k])
+    except ValueError as e:
+        return [f"{var.name}: {e}"]
+    pos_a = np.asarray(pos, dtype=float)
+    keep = np.ones(len(pos_a), bool)
+    if not keep.any():
+        return [f"{var.name}: no number to draw"]
+    if var.display == "vlines":
+        ax.vlines(pos_a[keep], 0, 1, transform=ax.get_xaxis_transform(), colors=cols, linewidth=1.0,
+                  alpha=0.8, zorder=3, label=var.name)
+    else:
+        ax.hlines(pos_a[keep], 0, 1, transform=ax.get_yaxis_transform(), colors=cols, linewidth=1.0,
+                  alpha=0.8, zorder=3, label=var.name)
+    return [f"{var.name}: {_err(bad[0])} ({len(bad)} file{'s' * (len(bad) != 1)})"] if bad else []
 
 
 def _finish_axes(ax, heat, lines, errors, opts, logy: bool, extra_handles=()):
@@ -1007,6 +1075,8 @@ def _draw_layout_panel(fig, ax, name, p, members, left, right, xvar, xs, ctx, op
         ymin, ymax = layout.number(p.get("ymin_right")), layout.number(p.get("ymax_right"))
         if ymin is not None or ymax is not None:
             ax2.set_ylim(ymin, ymax)
+    if str(p.get("lines", "") or "").strip():  # Lines over the subplot (overlays.py)
+        errors += overlays.draw_overlays(ax, p["lines"], lambda n, r=ctx.results: _overlay_lookup(n, r))
     _finish_axes(ax, heat, lines, errors, opts, opts.logy or bool(p.get("logy")), extra_handles=twins)
     if getattr(ax, "_npyviewer_inner", False):
         ax.set_ylabel("")

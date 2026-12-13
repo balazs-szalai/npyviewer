@@ -50,7 +50,11 @@ Press **F1** in the viewer for the built-in user guide.
 - **Drawing**: long lines are drawn as their per-pixel outline (re-made on
   zoom), many files' lines as one object, thousands of lines by helper
   processes on all cores (`rasterize.py`); the figure is built in the
-  background with Cancel. Heatmaps on one x grid are drawn as images.
+  background with Cancel. Heatmaps on one x grid are drawn as images; big
+  heatmaps (or dozens of them) by the helper processes in strips over all cores.
+  The subplot layout is kept after the first draw (zoom / pan redraws skip it),
+  view zoom shows the old picture stretched until the new one is drawn, and
+  saving redraws the heatmap images at the file's resolution.
   *Heatmap + projections* adds the mean along x above and per row to the right.
 - **Free layouts** (Figure -> Layout...): the subplots as a text grid
   (`A A B / C C B`, spans, nested `C = c1 c2`), row heights / column widths,
@@ -145,7 +149,10 @@ src/npyviewer/
   procload.py         loading many files in the helper processes, straight into shared stacks
   fileagg.py          fmean & co.: functions over all files
   drawing.py          fast drawing: line outlines, collections, LinesLayer
-  rasterize.py        drawing very many lines in helper processes
+  rasterize.py        drawing very many lines and big heatmaps in helper processes
+  overlays.py         lines over subplots (Layout... -> Lines, styles Vertical / Horizontal lines)
+  api.py              using it from Python scripts (npyviewer.open, Session, load_files, ...)
+  scriptgen.py        File -> Export as NPY Viewer script (the window's state as an api script)
   layout.py           free subplot layouts (text grid)
   textfit.py          finding and fixing overlapping texts in a drawn figure
   widgets/layout_dialog.py  Figure -> Layout... editor
@@ -204,7 +211,8 @@ one line per file; a 2-D value (e.g. `fstack(y)`) is drawn as a heatmap.
 Roles:
 
 - **X**: the x axis of a column. Each column can have its own X. A column
-  without one uses the first X.
+  without one uses the first X. With a free layout several variables can be X,
+  each for one subplot, a set of subplots (*Several subplots…*) or all others.
 - **Y**: drawn in subplot (**Row**, **Col**). Subplots in the same column
   share x. **Style** is *Lines / heatmap* (or an aggregate). **Share all x** / **Share all y**
   in the Figure tab give every subplot the same x and/or y range, so zooming
@@ -262,6 +270,55 @@ file colours (Auto = colour cycle up to 10 files, colormap above that).
 By default the setup is remembered between sessions (Settings). To add your
 own functions for expressions, put them in `HELPERS` in
 `src/npyviewer/expressions.py`.
+
+**Lines over a subplot** (Layout... -> *Lines*): `x = 5; y = 0 [k:];
+line(0, 0, 1, 2); slope(0, 1, -2); seg(...); xspan(4, 6)`, with an optional
+style `[r--]` and label `"text"`. Values may use variables - one value for the
+subplot's files (a gparam, `fmean(f0, by=run)`) gives that value, in each copy
+of a repeated layout its group's. The Style *Vertical / Horizontal lines* of a
+variable draws a line at each of its values.
+
+**Memory** (Settings): only what the figure uses is computed for all files
+(other variables: for the selected file, in the Result column), and
+intermediate results are dropped as soon as nothing needs them - only what is
+drawn stays in memory. *Keep intermediate results in memory* trades memory for
+faster editing. Scripts compute only what is asked for and keep results only
+while you hold them.
+
+## Using it from Python
+
+The loading, stacking, expressions and figures work without the window:
+
+```python
+import npyviewer as nv
+
+if __name__ == "__main__":          # the helper processes start the script again
+    s = nv.open(r"D:/data/run*", recursive=True)
+    s.define(r="file: resonance / r", T="file: meta / T", g="folder")
+    s.define("Z", "fstack(r, by=g)")
+    r = s["r"]                      # (files, points), stacked
+    maps = s.groups("Z", "g")       # {folder: 2-D array}
+    fig = s.figure("Resonances")    # a saved figure, as a matplotlib Figure
+    fig.savefig("resonances.pdf")
+```
+
+**File -> Export as NPY Viewer script** (Ctrl+Shift+E) writes the window's
+state as such a script: the files as they were opened (a folder stays a
+folder, recursive if subfolders were included; unticked / closed files become
+`s.drop([...])`), the plot setup and the figure - to extend with your own code.
+Progress bars in scripts: Settings, `nv.set_progress(False)` or `progress=False`.
+
+**VS Code / Jupyter:** Tools -> *Use in Python scripts & notebooks* shows the
+viewer's Python (for *Python: Select Interpreter*) and sets up a Jupyter kernel
+*NPY Viewer* with one click - no `sys.path` changes. In another uv project:
+`uv add --editable C:\tools\npyviewer`.
+
+Also `s.per_file`, `s.errors`, `s.table` (for pandas), `s.use_figure`, `s.drop`,
+`s.export_script`, and the building blocks `nv.find_files`, `nv.load_files`,
+`nv.compute`, `nv.draw_figure`, `nv.saved_figures`. Run scripts with the
+viewer's Python (`uv run --project C:\tools\npyviewer python script.py`) or
+`pip install -e` it elsewhere. Details: Help -> *Using NPY Viewer from Python
+scripts*.
 
 ## Saved figures
 

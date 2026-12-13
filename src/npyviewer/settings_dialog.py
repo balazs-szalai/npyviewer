@@ -78,6 +78,26 @@ class SettingsDialog(QDialog):
         self.remember_plot.setToolTip("Open another file with the same structure and get the same figure.")
         self.remember_plot.setChecked(settings.remember_plot)
 
+        self.lazy_compute = QCheckBox("Compute only what the figure uses")
+        self.lazy_compute.setToolTip(
+            "Variables that are not drawn (and not needed by what is drawn, its heatmap y, split, only,\n"
+            "Repeat per group or Lines) are not computed for all files - only for the selected file,\n"
+            "for the Result column. Saves time and memory with many files.")
+        self.lazy_compute.setChecked(settings.lazy_compute)
+        self.keep_intermediates = QCheckBox("Keep intermediate results in memory")
+        self.keep_intermediates.setToolTip(
+            "Off (saves memory): results only used to compute other variables are dropped as soon as\n"
+            "they are no longer needed, and computed again when something that uses them changes.\n"
+            "On: they stay, so editing an expression further down is faster - but with many files\n"
+            "they can need a lot of memory.")
+        self.keep_intermediates.setChecked(settings.keep_intermediates)
+
+        self.script_progress = QCheckBox("Progress bars in Python scripts (npyviewer.open & co.)")
+        self.script_progress.setToolTip(
+            "Scripts that use NPY Viewer show progress bars while loading files, arranging stacks,\n"
+            "computing variables and drawing figures. A script can override it: progress=False.")
+        self.script_progress.setChecked(settings.script_progress)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -92,7 +112,10 @@ class SettingsDialog(QDialog):
         form.addRow("Parallel file loading:", self.load_threads)
         form.addRow("Parallel computing:", self.compute_threads)
         form.addRow("Per-file Python work:", self.compute_processes)
+        form.addRow("Memory:", self.lazy_compute)
+        form.addRow("", self.keep_intermediates)
         form.addRow(self.remember_plot)
+        form.addRow(self.script_progress)
         form.addRow(buttons)
 
     def result_settings(self) -> Settings:
@@ -108,4 +131,7 @@ class SettingsDialog(QDialog):
             load_threads=self.load_threads.value(),
             compute_threads=self.compute_threads.value(),
             compute_processes=self.compute_processes.value(),
+            script_progress=self.script_progress.isChecked(),
+            lazy_compute=self.lazy_compute.isChecked(),
+            keep_intermediates=self.keep_intermediates.isChecked(),
         )

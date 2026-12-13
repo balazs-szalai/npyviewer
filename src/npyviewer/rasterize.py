@@ -22,7 +22,7 @@ _POOL_LOCK = threading.Lock()
 
 
 def workers() -> int:
-    return max(1, min(os.cpu_count() or 1, 16))
+    return max(1, min(os.cpu_count() or 1, 32))
 
 
 def _pool():
@@ -153,3 +153,136 @@ def over(top, bottom):
     with np.errstate(invalid="ignore", divide="ignore"):
         rgb = np.where(a > 0, (top[..., :3] * at + bottom[..., :3] * ab * (1 - at)) / a, 0)
     return np.concatenate([rgb, a], axis=-1)
+
+
+# ------------------------------------------------------------- heatmaps
+def draw_mesh(task: dict):
+    """In a helper process: draw (a vertical strip of) a heatmap onto an RGBA image of the
+    axes' size - only the part in view, reduced to about the image's resolution."""
+    import warnings
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from . import heatmap_core, shm
+
+    cache: dict = {}
+    try:
+        Z = shm.attach(task["Z"], cache)
+        X = shm.attach(task["X"], cache) if isinstance(task["X"], tuple) else task["X"]
+        Y = shm.attach(task["Y"], cache) if isinstance(task["Y"], tuple) else task["Y"]
+        w, h, dpi = task["width"], task["height"], task["dpi"]
+        (x0, x1), (y0, y1) = task["xlim"], task["ylim"]
+        fig = Figure(figsize=(w / dpi, h / dpi), dpi=dpi)
+        fig.patch.set_alpha(0)
+        ax = fig.add_axes((0, 0, 1, 1))
+        ax.set_axis_off()
+        ax.patch.set_alpha(0)
+        if task.get("logy"):
+            ax.set_yscale("log")
+        if task.get("logx"):
+            ax.set_xscale("log")
+        lo_x, hi_x = min(x0, x1), max(x0, x1)
+        lo_y, hi_y = min(y0, y1), max(y0, y1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if np.ndim(X) == 1 and np.ndim(Y) == 1:
+                X = np.asarray(X, dtype=float)
+                Y = np.asarray(Y, dtype=float)
+                cols = _visible(X, lo_x, hi_x)
+                order = np.argsort(Y, kind="stable")
+                Ys = Y[order]
+                keep = order[_visible(Ys, lo_y, hi_y)]
+                if keep.size and cols.size:
+                    Zv = np.asarray(Z[keep][:, cols], dtype=float)
+                    Xv, Yv = X[cols], Y[keep]
+                    fc = max(1, Zv.shape[1] // max(2 * w, 1))
+                    fr = max(1, Zv.shape[0] // max(2 * h, 1))
+                    if fc > 1:
+                        c = (Zv.shape[1] // fc) * fc
+                        Zv = np.nanmean(Zv[:, :c].reshape(Zv.shape[0], -1, fc), axis=2)
+                        Xv = Xv[:c].reshape(-1, fc).mean(axis=1)
+                    if fr > 1:
+                        r = (Zv.shape[0] // fr) * fr
+                        Zv = np.nanmean(Zv[:r].reshape(-1, fr, Zv.shape[1]), axis=1)
+                        Yv = Yv[:r].reshape(-1, fr).mean(axis=1)
+                    heatmap_core.heatmap(ax, [Xv] * len(Zv), list(Zv), Yv, equal_height=task.get("equal", False),
+                                         log=task.get("logy", False), duplicates=task.get("duplicates", "split"),
+                                         cmap=task["cmap"], norm=task["norm"])
+            else:
+                Zf = np.asarray(Z)
+                Xb = np.broadcast_to(np.asarray(X, dtype=float), Zf.shape) if np.ndim(X) == 1 else np.asarray(X)
+                Yb = (np.broadcast_to(np.asarray(Y, dtype=float)[:, None], Zf.shape) if np.ndim(Y) == 1
+                      else np.asarray(Y))
+                inside = (Xb >= lo_x) & (Xb <= hi_x) & (Yb >= lo_y) & (Yb <= hi_y)
+                rows = np.flatnonzero(inside.any(axis=1))
+                cols = np.flatnonzero(inside.any(axis=0))
+                if rows.size and cols.size:
+                    r0, r1 = max(rows[0] - 1, 0), min(rows[-1] + 2, Zf.shape[0])
+                    c0, c1 = max(cols[0] - 1, 0), min(cols[-1] + 2, Zf.shape[1])
+                    Zv, Xv, Yv = Zf[r0:r1, c0:c1], Xb[r0:r1, c0:c1], Yb[r0:r1, c0:c1]
+                    from .render import _reduce_mesh
+                    Zv, Xv, Yv = _reduce_mesh(np.asarray(Zv, dtype=float), np.asarray(Xv, dtype=float),
+                                              np.asarray(Yv, dtype=float), max_rows=max(2 * h, 2), max_cols=max(2 * w, 2))
+                    if Zv.shape[0] > 1 and Zv.shape[1] > 1:
+                        ax.pcolormesh(Xv, Yv, Zv, shading="nearest", cmap=task["cmap"], norm=task["norm"])
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y0, y1)
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        rgba = np.asarray(canvas.buffer_rgba())
+        return rgba.shape, rgba.tobytes()
+    finally:
+        cache.clear()
+
+
+def _visible(v, lo, hi):
+    """Indices of the (sorted or not) positions v within [lo, hi], plus one neighbour on each side."""
+    idx = np.flatnonzero((v >= lo) & (v <= hi))
+    if idx.size == 0:
+        near = np.argsort(np.abs(v - (lo + hi) / 2))[:2]
+        return np.sort(near)
+    a, b = idx[0], idx[-1]
+    return np.arange(max(a - 1, 0), min(b + 2, len(v)))
+
+
+class MeshRequest:
+    """A heatmap to draw at one size and view, in vertical strips on several cores."""
+
+    def __init__(self, Z_desc, X, Y, cmap, norm, width: int, height: int, dpi: float, xlim, ylim, **opts):
+        self.cancelled = False
+        self._image = None
+        strips = max(1, min(workers(), width // 240))
+        bounds = [round(k * width / strips) for k in range(strips + 1)]
+        x0, x1 = xlim
+        logx = opts.get("logx", False)
+        pool = _pool()
+        self._futures = []
+        for a, b in zip(bounds, bounds[1:]):
+            if b <= a:
+                continue
+            if logx and x0 > 0 and x1 > 0:
+                lx0, lx1 = np.log10(x0), np.log10(x1)
+                sub = (10 ** (lx0 + (lx1 - lx0) * a / width), 10 ** (lx0 + (lx1 - lx0) * b / width))
+            else:
+                sub = (x0 + (x1 - x0) * a / width, x0 + (x1 - x0) * b / width)
+            task = dict(Z=Z_desc, X=X, Y=Y, cmap=cmap, norm=norm, width=b - a, height=height, dpi=dpi,
+                        xlim=sub, ylim=tuple(ylim), **opts)
+            self._futures.append(pool.submit(draw_mesh, task))
+
+    def done(self) -> bool:
+        return self.cancelled or all(f.done() for f in self._futures)
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        for f in self._futures:
+            f.cancel()
+
+    def result(self):
+        if self._image is None:
+            parts = []
+            for f in self._futures:
+                shape, data = f.result()
+                parts.append(np.frombuffer(data, dtype=np.uint8).reshape(shape))
+            self._image = np.ascontiguousarray(np.hstack(parts))
+        return self._image

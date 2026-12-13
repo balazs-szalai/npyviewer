@@ -14,9 +14,18 @@ from PySide6.QtWidgets import (
 from ..datapath import name_for_path, unique_name
 from ..introspect import shape_str, type_name
 from ..expressions import rename_in_expression
+from ..evaluation import NotComputed, NotKept
 from ..plotspec import Variable, available_names, evaluate_all
 from .expression_dialog import ExpressionDialog
 from .theme import error_color
+
+QUIET = (NotComputed, NotKept)  # not errors: values left out to save time / memory
+MULTI = "\x00several"  # the subplot choice "Several subplots…" of an X
+
+
+def _cells(var) -> list:
+    """The subplots of a variable's cell ("a,b" -> ["a", "b"]; "" -> [] = all)."""
+    return [c.strip() for c in str(getattr(var, "cell", "") or "").split(",") if c.strip()]
 
 ROLE_LABELS = {"none": "—", "x": "X", "y": "Y", "f": "File value"}
 ROLE_KEYS = list(ROLE_LABELS)
@@ -28,7 +37,10 @@ STYLE_TIP = (
     "  2-D array giving every point its own position (e.g. a temperature measured with each point).\n"
     "  Arrays per file for the X likewise place every point at its own x.\n"
     "Heatmap + projections: with the mean along x above and the mean of every row at the right.\n"
-    "Averages over files are expressions: fmean(y, x), fmedian(y), fmean(y, by=T), ..."
+    "Averages over files are expressions: fmean(y, x), fmedian(y), fmean(y, by=T), ...\n"
+    "Vertical / Horizontal lines: a line across the subplot at each value (a number or numbers\n"
+    "  per file, e.g. a fitted resonance frequency; the same for all files: one line).\n"
+    "Fixed lines (x = 5, y = 0, line(...)): Figure → Layout… → Lines."
 )
 COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES = range(8)
 HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Files", "Result"]
@@ -193,10 +205,22 @@ class PlotSetup(QWidget):
     def _assign_role(self, var: Variable, role: str, where: Where = None) -> None:
         var.role = "none"  # so it doesn't count while computing the placement
         if role == "x":
-            var.col = where if isinstance(where, int) and where >= 1 else self.active_col
-            for v in self.vars:
-                if v is not var and v.role == "x" and v.col == var.col:
-                    v.role = "none"
+            layout_names = self._layout_names()
+            if layout_names:  # free layout: an X per subplot (or set of subplots)
+                others = [v for v in self.vars if v is not var and v.role == "x"]
+                covered = {c for v in others for c in _cells(v)}
+                free = [n for n in layout_names if n not in covered]
+                # a new X: the first subplot no X has yet (the first X: all subplots; none
+                # left: it replaces the X of "all subplots")
+                var.cell = "" if not others else (free[0] if free else "")
+                for v in others:
+                    if not _cells(var) and not _cells(v):
+                        v.role = "none"
+            else:
+                var.col = where if isinstance(where, int) and where >= 1 else self.active_col
+                for v in self.vars:
+                    if v is not var and v.role == "x" and v.col == var.col:
+                        v.role = "none"
         elif role == "f":
             for v in self.vars:
                 if v is not var and v.role == "f":
@@ -324,8 +348,14 @@ class PlotSetup(QWidget):
                 continue
             val = current.get(var.name)
             failed = [(lbl, vals[var.name]) for lbl, vals in all_results
-                      if isinstance(vals.get(var.name), Exception)]
-            if isinstance(val, Exception):
+                      if isinstance(vals.get(var.name), Exception) and not isinstance(vals.get(var.name), QUIET)]
+            quiet = isinstance(val, QUIET)
+            if quiet:
+                text = "(not used by the figure)" if isinstance(val, NotComputed) else "(not kept in memory)"
+                tip = (f"{val}.\nSettings -> Memory: 'Compute only what the figure uses' / 'Keep intermediate "
+                       "results in memory'.")
+                bad = False
+            elif isinstance(val, Exception):
                 text, tip, bad = f"⚠ {type(val).__name__}", f"{type(val).__name__}: {val}", True
             else:
                 text, tip, bad = describe_short(val), "", False
@@ -336,7 +366,8 @@ class PlotSetup(QWidget):
                 bad = True
             item.setText(text)
             item.setToolTip(tip)
-            item.setForeground(QBrush(QColor(error_color())) if bad else self.palette().text())
+            item.setForeground(QBrush(QColor(error_color())) if bad else
+                               self.palette().placeholderText() if quiet else self.palette().text())
         self.table.blockSignals(False)
 
     def _rebuild(self) -> None:
@@ -371,8 +402,10 @@ class PlotSetup(QWidget):
             if layout_names:  # free layout: subplot by name, and which y axis
                 cell = QComboBox()
                 options = ([("(all subplots)", "")] if var.role == "x" else []) + [(n, n) for n in layout_names]
-                if var.role == "x" and "," in var.cell:  # one X for several subplots (from Row/Col)
+                if var.role == "x" and "," in var.cell:  # one X for several subplots
                     options.append((var.cell.replace(",", ", "), var.cell))
+                if var.role == "x" and len(layout_names) > 1:
+                    options.append(("Several subplots…", MULTI))
                 for label, _ in options:
                     cell.addItem(label)
                 keys_ = [k for _, k in options]
@@ -380,8 +413,9 @@ class PlotSetup(QWidget):
                     "" if var.role == "x" else layout_names[0])
                 cell.setCurrentIndex(keys_.index(current_cell) if current_cell in keys_ else 0)
                 cell.setEnabled(var.role in ("x", "y"))
-                cell.setToolTip("The subplot (Figure → Layout…). For an X: the subplot it is the x of "
-                                "(all: every subplot without its own X).")
+                cell.setToolTip("The subplot (Figure → Layout…). For an X: the subplots it is the x of "
+                                "(all: every subplot without its own X; Several subplots…: pick them). "
+                                "Several variables can be X, each for its own subplots.")
                 cell.currentIndexChanged.connect(lambda i, v=var, k=keys_: self._on_cell(v, k[i]))
                 self.table.setCellWidget(row, COL_ROW, cell)
                 side = QComboBox()
@@ -475,8 +509,51 @@ class PlotSetup(QWidget):
             return []
 
     def _on_cell(self, var: Variable, cell: str) -> None:
+        if cell == MULTI:
+            picked = self._pick_subplots(var)
+            QTimer.singleShot(0, self._rebuild)
+            if picked is None:
+                return
+            cell = ",".join(picked)
         var.cell = cell
+        if var.role == "x":  # a subplot has one X: taken from the other X variables
+            mine = set(_cells(var))
+            for v in self.vars:
+                if v is not var and v.role == "x" and _cells(v) and mine:
+                    rest = [c for c in _cells(v) if c not in mine]
+                    if len(rest) != len(_cells(v)):
+                        if rest:
+                            v.cell = ",".join(rest)
+                        else:
+                            v.role = "none"
+                        QTimer.singleShot(0, self._rebuild)
         self.changed.emit()
+
+    def _pick_subplots(self, var: Variable):
+        """The subplots an X is for: checkboxes. Returns the names, or None (cancelled)."""
+        from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QVBoxLayout
+        names = self._layout_names()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{var.name}: x of which subplots?")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f"<b>{var.name}</b> is the x of these subplots<br>"
+                             "(a subplot taken from another X no longer uses that one):"))
+        others = {c: v.name for v in self.vars if v is not var and v.role == "x" for c in _cells(v)}
+        mine = set(_cells(var))
+        boxes = []
+        for n in names:
+            box = QCheckBox(n + (f"   (now: {others[n]})" if n in others else ""))
+            box.setChecked(n in mine)
+            lay.addWidget(box)
+            boxes.append((n, box))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        picked = [n for n, b in boxes if b.isChecked()]
+        return picked or None
 
     def _on_axis(self, var: Variable, axis: str) -> None:
         var.axis = axis
@@ -498,6 +575,7 @@ class PlotSetup(QWidget):
                      ("lines", n)) for n in names]
         heat_y = var.heat_y if var.display in ("lines", "heatmap_proj") else ""
         choices.append(("Heatmap + projections" + (f", y = {heat_y}" if heat_y else ""), ("heatmap_proj", heat_y)))
+        choices += [("Vertical lines (x = value)", ("vlines", "")), ("Horizontal lines (y = value)", ("hlines", ""))]
         return choices
 
     def _on_display(self, var: Variable, display: str, heat_y: str = "") -> None:

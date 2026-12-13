@@ -9,7 +9,8 @@ from typing import Any
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+import numpy as np
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy,
     QToolButton, QVBoxLayout, QWidget,
@@ -25,6 +26,56 @@ from ..render import (
     COMPLEX_MODES, FILE_COLOR_MODES, HEAT_DUPLICATE_MODES, HEAT_ROW_MODES, PAGES, SPACINGS, STYLES, TEXT_SIZES,
     AUTO_PAGE, PlotOptions, RenderCancelled, all_colormaps, page_size_cm, render,
 )
+
+
+# ---------------------------------------------------------------- the layout, once
+def freeze_layout(fig) -> None:
+    """Keep the subplots where matplotlib's constrained layout put them; later redraws
+    (zoom, pan, new images) then skip the layout - with many subplots it is often the
+    slowest part of drawing. unfreeze_layout() before the figure's size changes."""
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+    engine = fig.get_layout_engine()
+    if isinstance(engine, ConstrainedLayoutEngine):
+        params = engine.get()
+        fig._npyviewer_layout = {k: params[k] for k in ("w_pad", "h_pad", "wspace", "hspace") if k in params}
+        fig._npyviewer_layout_inches = tuple(round(float(v), 4) for v in fig.get_size_inches())
+        fig._npyviewer_layout_view = _view(fig)
+        fig.set_layout_engine("none")
+
+
+def unfreeze_layout(fig) -> None:
+    params = getattr(fig, "_npyviewer_layout", None)
+    if params is not None:
+        fig._npyviewer_layout = None
+        fig.set_layout_engine("constrained", **params)
+
+
+def layout_is_stale(fig) -> bool:
+    """The figure's size (in inches) changed since the layout was kept."""
+    if getattr(fig, "_npyviewer_layout", None) is None:
+        return False
+    return tuple(round(float(v), 4) for v in fig.get_size_inches()) != fig._npyviewer_layout_inches
+
+
+def view_changed_since_layout(fig) -> bool:
+    return getattr(fig, "_npyviewer_layout", None) is not None and _view(fig) != fig._npyviewer_layout_view
+
+
+def _view(fig):
+    return tuple((tuple(round(v, 12) for v in ax.get_xlim()), tuple(round(v, 12) for v in ax.get_ylim()))
+                 for ax in fig.axes)
+
+
+def _hide_data(fig) -> list:
+    """Make the data artists invisible (for drawing only to measure the texts); returns them."""
+    from .. import textfit as _tf
+    hidden = []
+    for ax in _tf.all_axes(fig):
+        for a in (*ax.images, *ax.collections, *ax.lines):
+            if a.get_visible():
+                a.set_visible(False)
+                hidden.append(a)
+    return hidden
 
 
 class _Canvas(FigureCanvasQTAgg):
@@ -49,19 +100,84 @@ class _Canvas(FigureCanvasQTAgg):
         super().wheelEvent(event)  # matplotlib's scroll event ...
         event.ignore()              # ... and the scroll area scrolls
 
+    def _keep_preview(self) -> None:
+        """The current picture, to show stretched while the figure is drawn at a new size
+        (zooming the view, resizing): instant feedback instead of a blank canvas."""
+        renderer = getattr(self, "renderer", None)
+        if renderer is None or getattr(self, "last_draw_seconds", 0) <= self.SLOW_DRAW:
+            return
+        try:
+            buf = np.asarray(renderer.buffer_rgba())
+            h, w = buf.shape[:2]
+            self._preview = QImage(buf.data, w, h, 4 * w, QImage.Format_RGBA8888).copy()
+        except Exception:  # noqa: BLE001
+            self._preview = None
+
+    def _size_is_stale(self) -> bool:
+        renderer = getattr(self, "renderer", None)
+        if renderer is None:
+            return True
+        w, h = self.get_width_height(physical=True)
+        return (int(renderer.width), int(renderer.height)) != (w, h)
+
     def paintEvent(self, event):
+        preview = getattr(self, "_preview", None)
+        if preview is not None:
+            if self.busy or self._size_is_stale():
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                painter.drawImage(self.rect(), preview)
+                painter.end()
+                return
+            self._preview = None
         super().paintEvent(event)
         if not self.outlines or self.busy:
             return
         ratio = self.device_pixel_ratio or 1.0
         height = self.figure.bbox.height
+        # (boxes found at another zoom: the layout is kept, so everything just scales)
+        k = self.figure.dpi / (getattr(self, "outlines_dpi", None) or self.figure.dpi)
         painter = QPainter(self)
         painter.setPen(QPen(QColor(220, 30, 30), 1.6))
         painter.setBrush(QColor(255, 60, 60, 40))
         for b in self.outlines:
-            painter.drawRect(int(b.x0 / ratio) - 1, int((height - b.y1) / ratio) - 1,
-                             int(b.width / ratio) + 2, int(b.height / ratio) + 2)
+            painter.drawRect(int(k * b.x0 / ratio) - 1, int((height - k * b.y1) / ratio) - 1,
+                             int(k * b.width / ratio) + 2, int(k * b.height / ratio) + 2)
         painter.end()
+
+    def print_figure(self, *args, **kwargs):
+        """Saving (the toolbar's save button): images of heatmaps / very many lines drawn
+        again by the helper processes at the saved file's resolution, not the screen's."""
+        layers = layers_of(self.figure)
+        if not layers:
+            return super().print_figure(*args, **kwargs)
+        import matplotlib as mpl
+        dpi = kwargs.get("dpi") or mpl.rcParams["savefig.dpi"]
+        if not isinstance(dpi, (int, float)):
+            dpi = getattr(self.figure, "_original_dpi", self.figure.dpi)
+        k = max(float(dpi) / self.figure.dpi, 0.1)
+        kept = []
+        try:
+            for layer in layers:
+                kept.append((layer, layer.image.get_array(), layer.image.get_extent(), layer.target))
+                w, h, ldpi, xlim, ylim = layer.wanted()
+                layer.start((max(1, int(round(w * k))), max(1, int(round(h * k))), ldpi * k, xlim, ylim))
+            end = time.perf_counter() + 300
+            while time.perf_counter() < end and any(
+                    layer.request is not None and not layer.request.done() for layer in layers):
+                time.sleep(0.02)
+            for layer in layers:
+                layer.poll()
+            return super().print_figure(*args, **kwargs)
+        finally:
+            for layer, data, extent, target in kept:
+                if getattr(layer, "image", None) is None or layer.image.axes is None:
+                    continue  # (drawn directly instead)
+                layer.cancel()
+                if data is not None:
+                    layer.image.set_data(data)
+                    layer.image._extent = tuple(extent)
+                layer.target = target
 
     SLOW_DRAW = 0.12  # seconds: slower redraws (zoom, pan, new line images) go to a background thread
 
@@ -72,9 +188,12 @@ class _Canvas(FigureCanvasQTAgg):
         if getattr(self, "background_draw", None) is not None and getattr(self, "last_draw_seconds", 0) > self.SLOW_DRAW:
             self.background_draw()  # the window stays responsive meanwhile
             return
+        if layout_is_stale(self.figure):
+            unfreeze_layout(self.figure)
         t = time.perf_counter()
         super().draw()
         self.last_draw_seconds = time.perf_counter() - t
+        freeze_layout(self.figure)
 
     def draw_idle(self, *args, **kwargs):
         if self.busy:
@@ -83,6 +202,8 @@ class _Canvas(FigureCanvasQTAgg):
         super().draw_idle(*args, **kwargs)
 
     def resizeEvent(self, event):
+        if getattr(self, "_preview", None) is None:
+            self._keep_preview()
         if self.busy:
             self._pending_resize = True
             return
@@ -206,6 +327,7 @@ class _Scroll(QScrollArea):
 
 class FigureView(QWidget):
     exportRequested = Signal()
+    exportApiRequested = Signal()
     helpRequested = Signal(str)  # help topic id
 
     def __init__(self, parent=None):
@@ -389,11 +511,16 @@ class FigureView(QWidget):
             w.valueChanged.connect(self._on_option_changed)
         self._update_page_widgets()
 
-        self.export_button = QPushButton("Export script…")
+        self.export_button = QPushButton("Export script")
         self.export_button.setToolTip(
-            "Save a standalone Python script that loads the files and draws this figure\n"
-            "with plain matplotlib - a starting point for fine-tuning.")
-        self.export_button.clicked.connect(self.exportRequested)
+            "Save the figure as a Python script:\n"
+            "- standalone: loads the files and draws with plain matplotlib (no NPY Viewer needed)\n"
+            "- NPY Viewer script: uses npyviewer - folders stay folders, parallel loading and\n"
+            "  computing, results as NumPy - to extend with your own code")
+        export_menu = QMenu(self.export_button)
+        export_menu.addAction("Standalone script (plain matplotlib)…", self.exportRequested.emit)
+        export_menu.addAction("NPY Viewer script (uses npyviewer)…", self.exportApiRequested.emit)
+        self.export_button.setMenu(export_menu)
         self.layout_button = QPushButton("Layout…")
         self.layout_button.setToolTip("Free subplot layout: spans, nested grids, per-subplot titles, limits,\n"
                                       "log scales, a second y axis and sharing groups")
@@ -560,6 +687,7 @@ class FigureView(QWidget):
             return
         opts = self.options()
         args = (self._vars, self._results, opts, self._prepared)
+        unfreeze_layout(self.figure)
         auto = opts.page == AUTO_PAGE
         if auto and self.holder.auto_inches is not None:  # start again from the window's size
             self.holder.auto_inches = None
@@ -575,12 +703,20 @@ class FigureView(QWidget):
                 render(self.figure, *args, cancelled=lambda: gen != self._render_gen or self._stop_drawing,
                        layers=self.use_layers)
 
-                def draw(_previous):
+                def draw(_previous, light=True):
+                    """light: without the data (images, lines, meshes) - only the texts' places
+                    matter for finding overlaps, and drawing the data is the slow part."""
                     fig = self.figure
-                    r = RendererAgg(int(round(fig.bbox.width)), int(round(fig.bbox.height)), fig.dpi)
-                    t = time.perf_counter()
-                    fig.draw(r)
-                    canvas.last_draw_seconds = time.perf_counter() - t
+                    hidden = _hide_data(fig) if light else []
+                    try:
+                        r = RendererAgg(int(round(fig.bbox.width)), int(round(fig.bbox.height)), fig.dpi)
+                        t = time.perf_counter()
+                        fig.draw(r)
+                        if not light:
+                            canvas.last_draw_seconds = time.perf_counter() - t
+                    finally:
+                        for a in hidden:
+                            a.set_visible(True)
                     return r
 
                 def grow():
@@ -598,6 +734,15 @@ class FigureView(QWidget):
                 else:
                     renderer = draw(None)
                     box["overlaps"], box["fixes"] = textfit.find_overlaps(self.figure, renderer), []
+                # the layout is done: keep it (redraws after zooming / panning skip matplotlib's
+                # layout, often the slowest part with many subplots) and draw with the data
+                freeze_layout(self.figure)
+                if "grown" not in box:
+                    renderer = draw(None, light=False)
+                    try:  # (where the texts really are now, for the overlap count and outlines)
+                        box["overlaps"] = textfit.find_overlaps(self.figure, renderer)
+                    except Exception:  # noqa: BLE001
+                        pass
                 box["renderer"] = renderer
             except RenderCancelled:
                 box["cancelled"] = True
@@ -682,12 +827,29 @@ class FigureView(QWidget):
     # ------------------------------------------------ overlapping texts
     def _check_overlaps(self) -> None:
         if self.canvas.busy:
+            self._overlap_timer.start()  # (after that drawing)
             return
+        renderer = getattr(self.canvas, "renderer", None)
+        if renderer is not None and renderer is getattr(self, "_overlaps_renderer", None):
+            return  # (already found by the background drawing of this picture)
         try:
             renderer = self.canvas.get_renderer()
-            self.overlaps = textfit.find_overlaps(self.figure, renderer)
+            overlaps = textfit.find_overlaps(self.figure, renderer)
         except Exception:  # noqa: BLE001 - nothing to report then
-            self.overlaps = []
+            overlaps = []
+        self._apply_overlaps(overlaps)
+
+    def _apply_overlaps(self, overlaps) -> None:
+        view = _view(self.figure)
+        known = {o.text for o in self.overlaps}
+        new = [o for o in overlaps if o.text not in known and o.kind != "squeezed"]
+        if new and view_changed_since_layout(self.figure) and view != getattr(self, "_relaid_view", None):
+            self._relaid_view = view
+            unfreeze_layout(self.figure)  # zoomed / panned: new tick labels collide - lay out once more
+            self.canvas.draw_idle()
+            self._overlap_timer.start()
+            return
+        self.overlaps = overlaps
         self._set_overlap_status()
         self.canvas.update()
 
@@ -719,6 +881,7 @@ class FigureView(QWidget):
             for o in self.overlaps[:20]:
                 menu.addAction(o.text).setEnabled(False)
         self.canvas.outlines = [bb for o in self.overlaps for bb in o.boxes] if self.show_outlines else []
+        self.canvas.outlines_dpi = self.figure.dpi
 
     def _toggle_outlines(self, on: bool) -> None:
         self.show_outlines = on
@@ -736,14 +899,23 @@ class FigureView(QWidget):
         key = (w, h, self.figure.dpi)
         box = {}
 
+        relayout = layout_is_stale(self.figure)
+
         def run():
             from matplotlib.backends.backend_agg import RendererAgg
             try:
+                if relayout:
+                    unfreeze_layout(self.figure)
                 r = RendererAgg(w, h, key[2])
                 t = time.perf_counter()
                 self.figure.draw(r)
                 canvas.last_draw_seconds = time.perf_counter() - t
+                freeze_layout(self.figure)
                 box["renderer"] = r
+                try:  # (here, not in the window's thread: with many subplots it takes a moment)
+                    box["overlaps"] = textfit.find_overlaps(self.figure, r)
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as e:  # noqa: BLE001 - drawn normally afterwards
                 box["error"] = e
 
@@ -759,6 +931,9 @@ class FigureView(QWidget):
             if renderer is None:
                 canvas.last_draw_seconds = 0.0  # draw it in the GUI thread instead
             canvas.finished_background(renderer, key)
+            if renderer is not None and canvas.renderer is renderer and "overlaps" in box:
+                self._overlaps_renderer = renderer
+                self._apply_overlaps(box["overlaps"])
             if renderer is not None:
                 canvas.draw_event_after_background()
         QTimer.singleShot(15, poll)
@@ -801,7 +976,9 @@ class FigureView(QWidget):
                     layer._draw_directly()
                     self.canvas.draw_idle()
         if started:
-            self._layer_note.setText(f"Drawing {started} lines on {rasterize.workers()} cores…")
+            kinds = {getattr(layer, "what", "lines") for layer in layers_of(self.figure) if layer.request is not None}
+            what = " and ".join(sorted(kinds)) or "lines"
+            self._layer_note.setText(f"Drawing {what} on {rasterize.workers()} cores…")
             self._layer_box.show()
             self._layer_box.raise_()
             self._layer_poll.start(40)

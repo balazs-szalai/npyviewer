@@ -242,7 +242,7 @@ same kind of quantity; off by default.</p>
 groups, use <a href="topic:freelayout">Figure &rarr; Layout&hellip;</a>.</p>
 """),
 
-_t("freelayout", "Free subplot layouts (Layout…)", "layout mosaic grid span nested subplot title label limits range log aspect equal second y axis twin right axis share sharing group subplots arrangement repeat per group copies subsubplots block template", """
+_t("freelayout", "Free subplot layouts (Layout…)", "layout mosaic grid span nested subplot lines overlay vertical horizontal axvline axhline reference line band span several x variables different x axis per subplot title label limits range log aspect equal second y axis twin right axis share sharing group subplots arrangement repeat per group copies subsubplots block template", """
 <h1>Free subplot layouts</h1>
 <p>Beyond rows and columns: <b>Figure &rarr; Layout&hellip;</b> describes the arrangement as a small text grid.
 Every name is one subplot; repeating a name makes it span cells; <code>.</code> leaves a cell empty:</p>
@@ -258,8 +258,11 @@ The preview shows the boxes while you type (click one to edit its settings). <b>
 current arrangement; <b>Use Row/Col</b> (an empty grid) goes back to it.</p>
 <h2>Variables</h2>
 <p>With a free layout the Plot setup shows <b>Subplot</b> and <b>Y axis</b> instead of Row and Col: every Y is put
-into a subplot by name, on the <b>left</b> y axis or on a <b>right</b> one with its own scale. An X can belong to one
-subplot, or to <i>all subplots</i> that have no X of their own.</p>
+into a subplot by name, on the <b>left</b> y axis or on a <b>right</b> one with its own scale. <b>Several
+variables can be X</b>, each for its own subplots: an X belongs to one subplot, to <i>Several subplots&hellip;</i>
+(tick the ones it is for, e.g. A and B with time, C and D with frequency), or to <i>all subplots</i> that have no
+X of their own. Making a second variable X keeps the first one (the new X gets the first subplot without an X);
+a subplot given to one X is taken away from the others.</p>
 <h2>Per subplot</h2>
 <table>
 <tr><td>Title, X label, Y label</td><td>empty: automatic (the variables' names)</td></tr>
@@ -270,7 +273,28 @@ all); <i>Share all x/y</i> in the figure options still shares everything</td></t
 <tr><td>Right label, min, max, log</td><td>the second y axis</td></tr>
 <tr><td>X ticks, Y ticks, X rot</td><td>about how many tick labels; rotation of the x tick labels (see
 <a href="topic:options">Figure options</a> &rarr; overlapping labels)</td></tr>
+<tr><td>Lines</td><td>lines drawn over the subplot, see below</td></tr>
 </table>
+<h2>Lines over a subplot</h2>
+<p>The <b>Lines</b> column draws reference lines, separated by <code>;</code>:</p>
+<table>
+<tr><td><code>x = 5</code></td><td>a vertical line; also several: <code>x = [1, 2.5]</code></td></tr>
+<tr><td><code>y = 0</code></td><td>a horizontal line</td></tr>
+<tr><td><code>line(x0, y0, x1, y1)</code></td><td>an endless straight line through two points</td></tr>
+<tr><td><code>slope(x0, y0, m)</code></td><td>an endless line through a point with slope m</td></tr>
+<tr><td><code>seg(x0, y0, x1, y1)</code></td><td>a segment between two points</td></tr>
+<tr><td><code>xspan(x0, x1)</code>, <code>yspan(y0, y1)</code></td><td>a shaded band</td></tr>
+</table>
+<p>After an entry, a <b>style</b> in brackets (matplotlib's short format: <code>[r--]</code>, <code>[C2:]</code>,
+<code>[k]</code>; default: grey dashed) and a <b>legend label</b> in quotes:
+<code>x = f0 [C3--] "resonance"; y = 0 [k:]</code>.</p>
+<p>Values can be <b>expressions</b>: numbers, <code>pi</code>, <code>sqrt(2)</code>, &hellip; and the plot
+<b>variables</b>. A variable with one value for the subplot's files (a <code>gparam</code>, <code>fmean(f0,
+by=run)</code>, a constant) gives that value &ndash; in a layout repeated per group, <i>each copy its own group's
+value</i>. A number per file gives a line at every distinct value.</p>
+<p class="tip">Data-driven lines can also be a variable of their own: in the Plot setup, Style <b>Vertical
+lines</b> / <b>Horizontal lines</b> draws a line across the subplot at each of the variable's values (one per file,
+coloured like the file's lines, or one line when all files have the same value).</p>
 <h2>Repeating the layout for every group of files</h2>
 <p>The <b>whole layout</b> can be drawn once <b>per group of files</b>: the groups are the outer structure, and
 inside every copy the subplots are arranged as in the grid. In <b>Repeat per group</b> below the grid, choose for
@@ -488,7 +512,7 @@ Axis names are readable: <code>ax_r2c1</code> is row 2, column 1.</p>
 files a few times: first to collect the values, then with the averages).</p>
 """),
 
-_t("speed", "Speed and large datasets", "performance speed fast slow cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise processes multiprocessing helper shared memory gil", """
+_t("speed", "Speed and large datasets", "performance speed fast slow memory out of memory lazy intermediate cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise processes multiprocessing helper shared memory gil", """
 <h1>Speed and large datasets</h1>
 <h2>One result per variable, only what changed is computed</h2>
 <p>Every variable has <b>one result for all loaded files</b>: a stacked array with one row per file where the files
@@ -585,6 +609,23 @@ element-wise, along rows, over all files, or per file) &ndash; the place to look
 expected. If you
 change something meanwhile, the outdated computation stops and the new one starts &ndash; values that were already
 finished are kept and not computed again.</p>
+<h2>Memory: only what the figure needs</h2>
+<p>With many files every variable is a big array, so by default (Settings &rarr; Memory):</p>
+<ul>
+<li><b>Only what the figure uses is computed</b> for all files: X, Y, the file value, heatmap y, split / only,
+the Repeat-per-group variable, names in Lines &ndash; and whatever these use. Other variables are computed for the
+selected file only; their Result shows that value (or <i>(not used by the figure)</i> for ones that take all
+files, like <code>fmean</code>).</li>
+<li><b>Intermediate results are not kept</b>: <code>a = y*2</code> used only by <code>b = a - fmean(a)</code> is
+dropped as soon as <code>b</code> is computed (also <code>fmean</code>'s inputs). Only what is drawn stays in
+memory; the peak is lower too, since each intermediate is freed as soon as the next steps have it. Changing
+<code>b</code> computes <code>a</code> again &ndash; with all cores that is usually quicker than running out of
+memory. Turn on <i>Keep intermediate results in memory</i> when you edit a long chain and have the memory.</li>
+<li>The file data itself (items of the files) is always kept &ndash; it is the loaded data.</li>
+</ul>
+<p>In scripts, a <code>Session</code> computes only what you ask for and keeps results only while you hold them:
+<code>r = s["r"]</code> stays (and is used again by later steps); results nobody holds are freed and computed
+again when needed (<code>nv.open(..., keep_intermediates=True)</code> keeps everything).</p>
 <h2>Drawing the figure</h2>
 <ul>
 <li><b>Long lines</b> are drawn as their outline per pixel column (from the lowest to the highest point in it):
@@ -593,7 +634,15 @@ the real points.</li>
 <li><b>Many files' lines</b> of a variable are drawn as one object; with very many (thousands of lines), they are
 drawn by <b>helper processes on all cores</b> (<i>Drawing 13000 lines on 12 cores&hellip; Cancel</i>) and shown as
 one image in the live figure, drawn again after zooming, panning or resizing. The window stays usable meanwhile.</li>
-<li><b>Heatmaps</b> whose rows share one x grid are drawn as an image (fast at any size).</li>
+<li><b>Heatmaps</b> whose rows share one x grid are drawn as an image (fast at any size). Big heatmaps
+(and many of them, e.g. one per group) are drawn by the <b>helper processes</b>, each split into strips over
+the cores, only at the resolution the plot has on screen (<i>Drawing heatmaps on 31 cores&hellip;</i>), and drawn
+again after zooming or panning. Saving with the toolbar draws them again at the saved file's resolution.</li>
+<li><b>The subplots' places are kept</b> after the figure is laid out: redraws after zooming, panning or new
+images skip matplotlib's layout, often the slowest part with dozens of subplots. Changing the figure's size
+lays it out again. Colour bars of heatmaps are placed beside their plot (not part of the layout).</li>
+<li><b>Zooming the view</b> (Ctrl+wheel, &minus; / +) or resizing a slow figure shows the previous picture
+stretched at once, until the real drawing at the new size is done.</li>
 <li>The figure is built and drawn <b>in the background</b>: until it is ready the previous picture stays, and slow
 figures show <i>Drawing the figure&hellip; Cancel</i>.</li>
 </ul>
@@ -714,6 +763,87 @@ run or frequency), repeat the layout per group in <a href="topic:freelayout">Lay
 group</i> &rarr; <i>(whole layout)</i>: the groups outside, your subplots inside each.</p>
 """),
 
+_t("python", "Using NPY Viewer from Python scripts", "python script api import package session jupyter notebook vscode vs code kernel interpreter ipykernel progress bar export npyviewer script folder drop load files parallel compute expressions figure savefig automate batch npyviewer.open", """
+<h1>Using NPY Viewer from Python scripts</h1>
+<p>Everything the viewer does with files &ndash; parallel loading (helper processes, shared memory), stacking
+same-shaped arrays, the expressions with <code>fmean</code> / <code>fstack</code> / <code>gparam</code> &amp; co.,
+your user functions, and drawing figures &ndash; can be used from your own Python code:</p>
+<pre>import npyviewer as nv
+
+if __name__ == "__main__":      # needed: the helper processes start the script again
+    s = nv.open(r"D:/data/run*", recursive=True)        # folders, globs, files
+    s.define(r="file: resonance / r", T="file: meta / T", g="folder")
+    s.define("Z", "fstack(r, by=g)")
+
+    r = s["r"]                  # all files stacked: shape (files, points)
+    maps = s.groups("Z", "g")   # {folder: 2-D array}
+    T = s.per_file("T")         # one value per file
+    cols = s.table("T")         # {"file": ..., "T": ...} -> pandas.DataFrame(cols)
+
+    fig = s.figure("Resonances")    # a figure saved in the viewer, drawn for these files
+    fig.axes[0].axvline(5)          # ... a normal matplotlib Figure
+    fig.savefig("resonances.pdf")
+</pre>
+<h2>The session</h2>
+<table>
+<tr><td><code>nv.open(files, recursive=False, allow_pickle=None, processes=None, threads=None, progress=False)</code></td>
+<td>loads the files; options left at None use the viewer's settings</td></tr>
+<tr><td><code>s.add(more)</code></td><td>loads more files</td></tr>
+<tr><td><code>s.define(name, definition, role=..., subplot=..., style=...)</code>, <code>s.define(a=..., b=...)</code></td>
+<td>a variable: an expression, or <code>"file: a / b / [0]"</code> for an item of the files (as the Plot setup shows it).
+Options as in the Plot setup: role (<code>"x"</code>, <code>"y"</code>, <code>"file value"</code>), subplot (a layout
+name; for an X also a list), axis, style (<code>"lines"</code>, <code>"heatmap_proj"</code>, <code>"vlines"</code>,
+<code>"hlines"</code>), heat_y, split, only</td></tr>
+<tr><td><code>s[name]</code></td><td>the result: the value itself when it is the same for all files (fmean, fstack, constants);
+else all files' values stacked (row k = file k), or a list. Raises <code>VariableError</code> if it failed for a file</td></tr>
+<tr><td><code>s.per_file(name)</code>, <code>s.errors(name)</code></td><td>one value per file (Exceptions where it failed); the failures</td></tr>
+<tr><td><code>s.groups(name, by)</code></td><td><code>{group value: result}</code> &ndash; a per-group result once, else the group's files stacked</td></tr>
+<tr><td><code>s.files</code>, <code>s.paths</code>, <code>s.labels</code>, <code>s.data(i)</code></td><td>the loaded files and their contents</td></tr>
+<tr><td><code>s.drop(...)</code></td><td>leaves files out: paths, labels or path endings like <code>"run3/f12.npy"</code></td></tr>
+<tr><td><code>s.use_figure(name)</code></td><td>takes a saved figure's variables and options (or a <code>.npyfig.json</code> file)</td></tr>
+<tr><td><code>s.figure(saved=None, layout=..., size_cm=(16, 10), **options)</code></td><td>a matplotlib Figure drawn like the
+viewer (with Avoid overlaps); options as in the Figure tab: <code>logy=True</code>, <code>cmap="magma"</code>,
+<code>text_size=8</code>, <code>spacing="Loose"</code>, &hellip;; <code>fig=plt.figure()</code> draws into a pyplot figure</td></tr>
+<tr><td><code>s.export_script(path)</code></td><td>the standalone script, like Export script&hellip;</td></tr>
+<tr><td><code>s.close()</code> / <code>with nv.open(...) as s:</code></td><td>stops the helper processes (also at exit)</td></tr>
+</table>
+<p>Results are computed when you ask for them &ndash; only what that needs &ndash; on all cores. They stay in memory
+as long as you hold them (<code>r = s["r"]</code>; later steps then use <code>r</code> instead of computing it
+again); results nobody holds are freed (<code>keep_intermediates=True</code> keeps everything, as does the
+setting). Arrays of many files live in shared memory &ndash; they stay valid as long as you keep them.</p>
+<h2>Starting from the window: Export as NPY Viewer script</h2>
+<p><b>File &rarr; Export as NPY Viewer script&hellip;</b> (Ctrl+Shift+E, also under <i>Export script</i> in the
+Figure tab) writes the current state as such a script: the files <b>as you opened them</b> &ndash; an opened
+folder stays a folder (with its subfolders if you included them), so new measurements in it are picked up next
+time; only files chosen one by one are listed; unticked or closed files become <code>s.drop([...])</code> &ndash;
+then every variable of the plot setup with its role, subplot and style, and the figure with its options and
+layout. Set things up in the window, export, and add your own steps to the script.</p>
+<p>(<i>Standalone script</i> is the other export: plain numpy and matplotlib, no NPY Viewer needed, every file
+listed.)</p>
+<h2>Progress bars</h2>
+<p>Loading, arranging the stacks, computing and drawing show a progress bar in the terminal or notebook when
+they take a moment. Switch them off in <b>Settings &rarr; Progress bars in Python scripts</b>, for one script
+with <code>nv.set_progress(False)</code>, or for one session with <code>nv.open(..., progress=False)</code>.</p>
+<h2>Building blocks</h2>
+<p>Each usable on its own: <code>nv.find_files(where, recursive)</code>, <code>nv.load_files(paths, ...)</code>
+(&rarr; Dataset objects with <code>.path</code>, <code>.data</code>), <code>nv.compute(&#123;name: definition&#125;,
+files)</code> (&rarr; a Job: <code>job.values(file)</code>), <code>nv.draw_figure(variables, results, ...)</code>,
+<code>nv.saved_figures()</code>, <code>nv.start_helpers(n)</code> / <code>nv.stop_helpers()</code>,
+<code>nv.use_user_functions(path)</code>.</p>
+<h2>Running scripts, VS Code and notebooks</h2>
+<p><b>Tools &rarr; Use in Python scripts &amp; notebooks</b> shows the path of the viewer's own Python (with a
+Copy button) for VS Code's <i>Python: Select Interpreter &rarr; Enter interpreter path</i>, and sets up notebooks
+with one click: it installs <code>ipykernel</code> and adds a Jupyter kernel <i>NPY Viewer</i>, which you then
+pick in VS Code's kernel picker (<i>Select Another Kernel &rarr; Jupyter Kernel</i>) or in Jupyter, from any
+folder. No <code>sys.path</code> changes: the viewer's Python has npyviewer installed. From a terminal:</p>
+<pre>uv run --project C:\\tools\\npyviewer python my_script.py
+C:\\tools\\npyviewer\\.venv\\Scripts\\python.exe my_script.py</pre>
+<p>In a project with its own environment: <code>uv add --editable C:\\tools\\npyviewer</code> (or
+<code>pip install -e C:\\tools\\npyviewer</code>) &ndash; editable, so it follows updates of the viewer.</p>
+<p class="tip">On Windows the helper processes start your script again, so put its work under
+<code>if __name__ == "__main__":</code> (in Jupyter this is not needed). Without them: <code>processes=0</code>.</p>
+"""),
+
 _t("user", "User functions and Python packages (scipy, ...)", "user functions own python script import scipy package install pip uv module def decorator elementwise rowwise reduces custom library", """
 <h1>User functions and Python packages</h1>
 <h2>Your own functions</h2>
@@ -751,7 +881,7 @@ is remembered for this computer and installed again automatically when the envir
 update that changes the Python version).</p>
 """),
 
-_t("settings", "Settings", "settings preferences pickle ask mmap memory map large files encoding max items precision remember", """
+_t("settings", "Settings", "settings preferences pickle ask mmap memory map large files encoding max items precision remember lazy intermediate keep progress", """
 <h1>Settings</h1>
 <table>
 <tr><th>Setting</th><th>Meaning</th></tr>
@@ -769,7 +899,15 @@ _t("settings", "Settings", "settings preferences pickle ask mmap memory map larg
 <tr><td>Parallel file loading</td><td>How many files are read at the same time (default 8; 1 = one after another).
   Much faster for many files on network or ssh-mounted folders, where every file costs a few round trips &ndash;
   try 16&ndash;32 there.</td></tr>
+<tr><td>Memory: Compute only what the figure uses</td><td>On (default): variables that are not drawn &ndash; and
+  not needed by what is drawn &ndash; are computed only for the selected file (Result column), not for all files.
+  See <a href="topic:speed">Speed and large datasets</a> &rarr; Memory.</td></tr>
+<tr><td>Memory: Keep intermediate results in memory</td><td>Off (default): results only used to compute other
+  variables are dropped as soon as they are no longer needed, and computed again when needed. On: faster editing
+  further down, more memory.</td></tr>
 <tr><td>Remember the plot setup</td><td>Restore variables and figure on the next start.</td></tr>
+<tr><td>Progress bars in Python scripts</td><td>See <a href="topic:python">Using NPY Viewer from Python
+  scripts</a>.</td></tr>
 </table>
 <p>Window size and panel sizes are remembered as well.</p>
 """),

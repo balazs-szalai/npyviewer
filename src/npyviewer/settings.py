@@ -19,6 +19,9 @@ class Settings:
     load_threads: int = 8           # files loaded at the same time (1 = one after another)
     compute_threads: int = 0        # threads computing variables (0 = all cores)
     compute_processes: int = -1     # helper processes for per-file Python work (-1 = cores - 1, 0 = none)
+    lazy_compute: bool = True       # compute only the variables the figure uses (and what they need)
+    keep_intermediates: bool = False  # keep results only used to compute others (False: drop them, saves memory)
+    script_progress: bool = True    # Python scripts (npyviewer.open & co.): progress bars for loading / computing
 
     def processes(self) -> int:
         from .procpool import auto_size

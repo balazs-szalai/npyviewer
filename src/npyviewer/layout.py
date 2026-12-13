@@ -32,7 +32,7 @@ import re
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROPERTIES = ("title", "xlabel", "ylabel", "xmin", "xmax", "ymin", "ymax", "logx", "logy", "equal",
               "sharex", "sharey", "ylabel_right", "ymin_right", "ymax_right", "logy_right",
-              "xticks", "yticks", "xrot")
+              "xticks", "yticks", "xrot", "lines")
 
 
 class LayoutError(ValueError):
@@ -215,8 +215,12 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
                 nr, nc = arrangement(n, arrange, ncols)
                 outer = slot.subgridspec(nr, nc)
                 inner = defs[name]
+                single = len(inner) == 1 and len(inner[0]) == 1 and inner[0][0] not in defs and inner[0][0] != "."
                 for k in range(n):
                     cell = outer[k // nc, k % nc]
+                    if single:
+                        out.setdefault(inner[0][0], []).append((cell, (name, k), True))
+                        continue
                     place(inner, cell.subgridspec(len(inner), len(inner[0])), (name, k), True)
             elif name in defs:
                 inner = defs[name]
@@ -236,9 +240,13 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
         n, arrange, ncols = counts[ALL]
         nr, nc = arrangement(n, arrange, ncols)
         copies = area.subgridspec(nr, nc) if area is not None else fig.add_gridspec(nr, nc)
+        single = len(rows) == 1 and len(rows[0]) == 1 and rows[0][0] not in defs and rows[0][0] != "."
         for k in range(n):
-            top = copies[k // nc, k % nc].subgridspec(len(rows), len(rows[0]), height_ratios=heights,
-                                                       width_ratios=widths)
+            cell = copies[k // nc, k % nc]
+            if single:  # one subplot per copy: the copy's cell itself (fewer nested grids: faster layout)
+                out.setdefault(rows[0][0], []).append((cell, (ALL, k), True))
+                continue
+            top = cell.subgridspec(len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
             place(rows, top, (ALL, k), True)
         return out
     if area is not None:

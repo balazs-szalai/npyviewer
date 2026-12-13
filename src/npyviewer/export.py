@@ -16,9 +16,9 @@ from typing import Any
 
 import numpy as np
 
-from . import __version__, expressions, fileagg, heatmap_core, layout, userscript
+from . import __version__, expressions, fileagg, heatmap_core, layout, overlays, userscript
 from .expressions import HELPERS, expression_names
-from .plotspec import HEATMAPS, Variable
+from .plotspec import HEATMAPS, MARKS, Variable
 from .render import HEAT_DUPLICATE_MODES, LINESTYLES, MAX_LEGEND_ENTRIES, STYLES, PlotOptions
 
 INDENT = "    "
@@ -361,7 +361,10 @@ def export_script(
     first_x = next((v for v in variables if v.role == "x"), None)
     fvar = next((v for v in variables if v.role == "f"), None)
     from .render import heat_value
-    heat_vars = [v for v in ys if heat_value(v, results)[0] is not None]
+    heat_vars = [v for v in ys if v.display not in MARKS and heat_value(v, results)[0] is not None]
+    lay_props = ((opts.layout or {}).get("subplots", {}) or {}) if layout.is_active(getattr(opts, "layout", None)) else {}
+    need_overlays = any(v.display in MARKS for v in ys) or any(
+        str((p or {}).get("lines", "") or "").strip() for p in lay_props.values())
     line_vars = [v for v in ys if v.display == "lines" and v not in heat_vars]  # one line per file
 
     per_file_needed = set()
@@ -428,6 +431,21 @@ def export_script(
     for fn in dict.fromkeys(helpers_needed):
         s.blank(2)
         s.add(*inspect.getsource(fn).rstrip().split("\n"))
+    if need_overlays:  # lines over subplots (Layout... -> Lines, styles Vertical / Horizontal lines)
+        s.blank(2)
+        s.add("import re", "")
+        s.add(f"OVERLAY_NAMES = {{k: getattr(np, k) for k in {tuple(k for k in overlays.OVERLAY_NAMES if k != 'np')!r}}}",
+              'OVERLAY_NAMES["np"] = np')
+        for obj in (overlays.overlay_entries, overlays.parse_overlay, overlays.overlay_values, overlays._Names,
+                    overlays.overlay_eval, overlays.overlay_style, overlays._numbers, overlays.draw_overlays):
+            s.blank(2)
+            s.add(*inspect.getsource(obj).rstrip().split("\n"))
+        s.blank(2)
+        s.add("def file_value(name):",
+              f'{INDENT}"""A variable for the Lines: the same for all (these) files -> that value, else the distinct numbers."""',
+              f"{INDENT}if not data or name not in data[0]:",
+              f"{INDENT*2}raise KeyError(name)",
+              f"{INDENT}return overlay_values([v[name] for v in data])")
     if heat_vars:
         s.blank(2)
         s.add("def colorbar_beside(mesh, ax, label):",
@@ -708,6 +726,11 @@ def _emit_layout(s, opts, variables, ys, emit_cell, colorbar: bool = False) -> l
 
 def _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, split) -> None:
     emit_cell(ax, left, xvar, f"subplot {name}", opts.logy or bool(p.get("logy")))
+    if str(p.get("lines", "") or "").strip():
+        s.add(f"for err in draw_overlays({ax}, {p['lines']!r}, file_value):  # Lines (x = ..., y = ..., line(...))",
+              f"{INDENT}print(err)")
+        if any(overlays.parse_overlay(e)[3] for e in overlays.overlay_entries(p["lines"]) if _parses(e)):
+            s.add(f'{ax}.legend(fontsize="small")  # (with the labelled lines)')
     if right:
         s.add(f"{ax}_right = {ax}.twinx()  # second y axis")
         emit_cell(f"{ax}_right", right, xvar, f"subplot {name}, right y axis", bool(p.get("logy_right")))
@@ -738,6 +761,14 @@ def _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, split)
     rot = layout.number(p.get("xrot"))
     if rot is not None:
         s.add(f'{ax}.tick_params(axis="x", labelrotation={rot:g})')
+
+
+def _parses(entry) -> bool:
+    try:
+        overlays.parse_overlay(entry)
+        return True
+    except ValueError:
+        return False
 
 
 def _split_of(members) -> str:
@@ -785,6 +816,11 @@ def _complex_parts(expr: str, sample: np.ndarray, mode: str) -> list[tuple[str, 
 
 def _emit_lines(s, ax, var, vi, n_vars, xvar, x_sample, sample, opts, style_kw, nfiles) -> int:
     """Writes the plot call(s) for one Y variable; returns the number of legend entries."""
+    if var.display in MARKS:  # a line across the subplot at each value
+        which, trans = ("vlines", "get_xaxis_transform") if var.display == "vlines" else ("hlines", "get_yaxis_transform")
+        s.add(f"{ax}.{which}(np.ravel(file_value({var.name!r})), 0, 1, transform={ax}.{trans}(), "
+              f"colors=\"C{vi % 10}\", linewidth=1.0, alpha=0.8, label={var.name!r})")
+        return 1
     if sample is None:
         s.add(f"# {var.name}: could not be evaluated in the viewer - check compute()")
         return 0

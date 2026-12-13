@@ -14,7 +14,8 @@ ROLES = ("none", "x", "y", "f")
 # "heatmap_proj": the heatmap with its projections. (Averages over files are expressions:
 # fmean(y) & co.; old setups with the former "... of files" styles are converted.)
 HEATMAPS = ("heatmap_proj",)
-DISPLAYS = ("lines", *HEATMAPS)
+MARKS = ("vlines", "hlines")  # a vertical / horizontal line at each value (positions, e.g. f0 per file)
+DISPLAYS = ("lines", *HEATMAPS, *MARKS)
 OLD_AGGREGATES = {  # old style -> [(name suffix, expression with {a} = the arguments)]
     "mean": [("mean", "fmean({a})")], "median": [("median", "fmedian({a})")], "sum": [("sum", "fsum({a})")],
     "mean_std": [("mean", "fmean({a})"), ("minus_std", "fmean({a}) - fstd({a})"), ("plus_std", "fmean({a}) + fstd({a})")],
@@ -30,7 +31,7 @@ class Variable:
     role: str = "none"          # "x", "y", "f" (scalar per file) or "none"
     row: int = 1                # subplot position (role "y")
     col: int = 1                # subplot column (roles "y" and "x")
-    display: str = "lines"      # "lines" (2-D: heatmap) or "heatmap_proj" (role "y")
+    display: str = "lines"      # "lines" (2-D: heatmap), "heatmap_proj", "vlines" / "hlines" (role "y")
     heat_y: str = ""            # heatmap y positions: a variable name ("": row numbers)
     compute: str = "auto"       # expressions: "auto", "per_file" or "all_files" (evaluation.py)
     remember: bool = False      # keep results of earlier versions (expensive expressions)
@@ -174,3 +175,28 @@ def convert_old_aggregates(variables: list[Variable]) -> list[Variable]:
             out.append(dataclasses_replace(v, name=name, path=None, expr=template.format(a=args), display="lines",
                                            heat_y="", split="", only="", params={}))
     return out
+
+
+def used_names(variables: list[Variable], layout_spec: dict | None = None) -> set[str]:
+    """The variables the figure itself uses: X, Y and the file value, the heatmap y, split /
+    only of the Ys, the layout's repeat-per-group variables and names in its Lines. (What
+    these need in turn is found by the evaluation.)"""
+    import re
+    names = {v.name for v in variables}
+    out = set()
+    for v in variables:
+        if v.role in ("x", "y", "f"):
+            out.add(v.name)
+        if v.role == "y":
+            out |= {n for n in (v.heat_y, v.split, v.only) if n}
+    spec = layout_spec or {}
+    try:
+        from . import layout
+        if layout.is_active(spec):
+            out |= {r["by"] for r in layout.repeats(spec).values()}
+            for p in (spec.get("subplots") or {}).values():
+                text = str((p or {}).get("lines", "") or "")
+                out |= set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", text)) & names
+    except Exception:  # noqa: BLE001 - then the layout's names are simply not counted
+        pass
+    return out & names

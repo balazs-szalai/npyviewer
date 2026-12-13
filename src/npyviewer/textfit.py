@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from matplotlib.ticker import LogLocator, MaxNLocator, ScalarFormatter
+from matplotlib.transforms import Bbox
 
 
 @dataclass
@@ -37,6 +38,9 @@ class Overlap:
     kind: str           # "crowded", "overlap", "plot area", "cut off"
     axes: tuple = ()    # the axes involved (for the fixes)
     axis: str = ""      # "x" / "y" for crowded tick labels
+
+    def __post_init__(self):  # fixed copies (an axes' own bbox follows later size changes)
+        self.boxes = [Bbox(b.get_points().copy()) for b in self.boxes]
 
 
 def axes_name(ax) -> str:
@@ -88,9 +92,18 @@ def _tick_labels(axis, renderer):
     return labels
 
 
+def all_axes(fig) -> list:
+    """The figure's axes and their child axes (e.g. colour bars placed beside a heatmap)."""
+    out = []
+    for ax in fig.axes:
+        out.append(ax)
+        out += [c for c in getattr(ax, "child_axes", []) if c not in out]
+    return out
+
+
 def collect(fig, renderer) -> list[Item]:
     items = []
-    for ax in fig.axes:
+    for ax in all_axes(fig):
         if not ax.get_visible():
             continue
         for axis_name, axis in (("x", ax.xaxis), ("y", ax.yaxis)):
@@ -127,6 +140,12 @@ def _hit(a, b, pad: float = 0.5) -> bool:
 
 
 def _rotated(ax, axis: str) -> bool:
+    kw = getattr(ax.xaxis if axis == "x" else ax.yaxis, "_major_tick_kw", None)
+    if isinstance(kw, dict) and "labelrotation" in kw:  # (cheap: no tick update)
+        try:
+            return abs(float(kw["labelrotation"]) % 180) > 1
+        except (TypeError, ValueError):
+            pass
     labels = (ax.get_xticklabels() if axis == "x" else ax.get_yticklabels())
     return bool(labels) and abs(labels[0].get_rotation() % 180) > 1
 
@@ -158,7 +177,7 @@ def find_overlaps(fig, renderer) -> list[Overlap]:
     fig_box = fig.bbox
     # 0. plot areas squeezed by their texts (matplotlib's layout gives up when texts need more room)
     for ax in fig.axes:
-        if not ax.get_visible() or getattr(ax, "_colorbar", None) is not None or hasattr(ax, "_npyviewer_cax_of"):
+        if not ax.get_visible() or getattr(ax, "_colorbar", None) is not None:
             continue
         b = ax.bbox
         small = 0.35 * fig.dpi  # about 9 mm
@@ -181,11 +200,26 @@ def find_overlaps(fig, renderer) -> list[Overlap]:
                 boxes = [b for p in pairs for b in p]
                 out.append(Overlap(f"{it.what} of {axes_name(it.ax)} crowd each other", boxes, "crowded",
                                    (it.ax,), it.what[0]))
-    # 2. texts of different subplots covering each other
-    for i, a in enumerate(items):
-        ua = a.union
-        for b in items[i + 1:]:
-            if (a.ax is not b.ax and _related(a.ax, b.ax)) or not _hit(ua, b.union):
+    # 2. texts of different subplots covering each other (candidates found with arrays:
+    # with dozens of subplots there are thousands of pairs)
+    unions = np.array([[min(x.x0 for x in it.boxes), min(x.y0 for x in it.boxes),
+                        max(x.x1 for x in it.boxes), max(x.y1 for x in it.boxes)] for it in items]).reshape(-1, 4)
+    related_cache: dict = {}
+
+    def related(p, q):
+        key = (id(p), id(q))
+        if key not in related_cache:
+            related_cache[key] = _related(p, q)
+        return related_cache[key]
+
+    def touching(A, B, pad):
+        return ((A[:, None, 0] + pad < B[None, :, 2]) & (B[None, :, 0] + pad < A[:, None, 2])
+                & (A[:, None, 1] + pad < B[None, :, 3]) & (B[None, :, 1] + pad < A[:, None, 3]))
+    if len(items) > 1:
+        cand = np.argwhere(np.triu(touching(unions, unions, 0.5), 1))
+        for i, j in cand:
+            a, b = items[i], items[j]
+            if a.ax is not b.ax and related(a.ax, b.ax):
                 continue
             hits = [(p, q) for p in a.boxes for q in b.boxes if _hit(p, q)]
             if hits:
@@ -196,10 +230,12 @@ def find_overlaps(fig, renderer) -> list[Overlap]:
                 out.append(Overlap(text, boxes, "same axes" if same else "overlap", (a.ax, b.ax),
                                    axis=(a.what + "|" + b.what)))
     # 3. texts running over another subplot's plot area
-    plot_areas = [ax for ax in fig.axes if ax.get_visible() and getattr(ax, "_colorbar", None) is None]
-    for it in items:
-        for ax in plot_areas:
-            if _related(it.ax, ax) or it.ax is None:
+    plot_areas = [ax for ax in all_axes(fig) if ax.get_visible() and getattr(ax, "_colorbar", None) is None]
+    if items and plot_areas:
+        areas = np.array([ax.bbox.extents for ax in plot_areas])
+        for i, k in np.argwhere(touching(unions, areas, 1.5)):
+            it, ax = items[i], plot_areas[k]
+            if it.ax is None or related(it.ax, ax):
                 continue
             inner = ax.bbox
             hits = [b for b in it.boxes if _hit(b, inner, pad=1.5)]
@@ -255,7 +291,7 @@ def _fewer_ticks(axis, boxes, ax) -> str:
             lab.set_ha("right")
         ax.tick_params(axis="x", labelrotation=35)
         return "rotated x tick labels"
-    axis.set_major_locator(MaxNLocator(nbins=2))
+    axis.set_major_locator(MaxNLocator(nbins=1 if n < 2 else 2))
     return "fewer y ticks"
 
 
@@ -266,24 +302,15 @@ def _scale_text(fig, factor: float) -> None:
             t.set_fontsize(max(5.0, t.get_fontsize() * factor))
         except Exception:  # noqa: BLE001
             pass
-    for ax in fig.axes:
+    for ax in all_axes(fig):
         for axis in (ax.xaxis, ax.yaxis):
             size = axis.get_ticklabels()[0].get_fontsize() if axis.get_ticklabels() else None
             if size:
                 ax.tick_params(axis="x" if axis is ax.xaxis else "y", labelsize=max(5.0, size))
 
 
-ROOM_KINDS = ("overlap", "plot area", "squeezed", "same axes", "cut off", "crowded")
-
-
-def fix(fig, draw, grow=None) -> tuple[list[str], list[Overlap], object]:
-    """Fix overlaps of a figure. draw(previous renderer or None) draws it and returns the
-    renderer. grow(): make the figure larger (False when it may not grow any more) - then
-    a figure that is too small for its texts grows instead of getting smaller text.
-    Returns (what was done, the overlaps that are left, the last renderer)."""
-    done: list[str] = []
-    renderer = draw(None)
-    overlaps = find_overlaps(fig, renderer)
+def _fix_ticks(fig, draw, renderer, overlaps, done):
+    """Crowded tick labels: shorter numbers, fewer ticks."""
     for _ in range(3):  # tick labels: shorter numbers, fewer ticks
         crowded = [o for o in overlaps if o.kind == "crowded"]
         if not crowded:
@@ -307,6 +334,21 @@ def fix(fig, draw, grow=None) -> tuple[list[str], list[Overlap], object]:
             break
         renderer = draw(renderer)
         overlaps = find_overlaps(fig, renderer)
+    return renderer, overlaps
+
+
+ROOM_KINDS = ("overlap", "plot area", "squeezed", "same axes", "cut off", "crowded")
+
+
+def fix(fig, draw, grow=None) -> tuple[list[str], list[Overlap], object]:
+    """Fix overlaps of a figure. draw(previous renderer or None) draws it and returns the
+    renderer. grow(): make the figure larger (False when it may not grow any more) - then
+    a figure that is too small for its texts grows instead of getting smaller text.
+    Returns (what was done, the overlaps that are left, the last renderer)."""
+    done: list[str] = []
+    renderer = draw(None)
+    overlaps = find_overlaps(fig, renderer)
+    renderer, overlaps = _fix_ticks(fig, draw, renderer, overlaps, done)
     # a 10^n factor colliding with the label or ticks of its own axes: into the label instead
     moved = False
     for o in overlaps:
@@ -363,6 +405,8 @@ def fix(fig, draw, grow=None) -> tuple[list[str], list[Overlap], object]:
         done.append("text 15 % smaller")
         renderer = draw(renderer)
         overlaps = find_overlaps(fig, renderer)
+    # (smaller plots now - e.g. the layout gave room to other texts: tick labels again)
+    renderer, overlaps = _fix_ticks(fig, draw, renderer, overlaps, done)
     return summarize(done), overlaps, renderer
 
 
