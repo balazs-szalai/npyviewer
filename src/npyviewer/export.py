@@ -360,12 +360,14 @@ def export_script(
     x_by_col = {v.col: v for v in variables if v.role == "x"}
     first_x = next((v for v in variables if v.role == "x"), None)
     fvar = next((v for v in variables if v.role == "f"), None)
-    from .render import heat_value
-    heat_vars = [v for v in ys if v.display not in MARKS and heat_value(v, results)[0] is not None]
+    from .render import _is_heat
+    heat_vars = [v for v in ys if v.display not in MARKS and _is_heat(v, results)]
+    use_layers = any(v.layer for v in ys)
     lay_props = ((opts.layout or {}).get("subplots", {}) or {}) if layout.is_active(getattr(opts, "layout", None)) else {}
     need_overlays = any(v.display in MARKS for v in ys) or any(
-        str((p or {}).get("lines", "") or "").strip() for p in lay_props.values())
-    line_vars = [v for v in ys if v.display == "lines" and v not in heat_vars]  # one line per file
+        str((p or {}).get("lines", "") or "").strip() for p in lay_props.values()) or any(
+        (v.label or "").strip() not in ("", "-") for v in ys)
+    line_vars = [v for v in ys if v.display in ("lines", "line") and v not in heat_vars]  # one line per file
 
     per_file_needed = set()
     if fvar is not None:
@@ -431,13 +433,24 @@ def export_script(
     for fn in dict.fromkeys(helpers_needed):
         s.blank(2)
         s.add(*inspect.getsource(fn).rstrip().split("\n"))
+    if use_layers:  # Plot setup -> Layer
+        s.blank(2)
+        s.add("def set_layers(ax, drawn):",
+              f'{INDENT}"""Plot setup -> Layer: what each variable drew, in the order of the layers (higher on top)."""',
+              f"{INDENT}levels = sorted({{layer for layer, _ in drawn}})",
+              f"{INDENT}width = 2.4 / len(levels)  # (below the spines, 2.5)",
+              f"{INDENT}for layer, artists in drawn:",
+              f"{INDENT * 2}k = levels.index(layer)",
+              f"{INDENT * 2}for a in artists:",
+              f"{INDENT * 3}a.set_zorder(k * width + min(max(a.get_zorder(), 0.0), 4.0) / 4.0 * width * 0.9)")
     if need_overlays:  # lines over subplots (Layout... -> Lines, styles Vertical / Horizontal lines)
         s.blank(2)
         s.add("import re", "")
         s.add(f"OVERLAY_NAMES = {{k: getattr(np, k) for k in {tuple(k for k in overlays.OVERLAY_NAMES if k != 'np')!r}}}",
               'OVERLAY_NAMES["np"] = np')
         for obj in (overlays.overlay_entries, overlays.parse_overlay, overlays.overlay_values, overlays._Names,
-                    overlays.overlay_eval, overlays.overlay_style, overlays._numbers, overlays.draw_overlays):
+                    overlays.overlay_eval, overlays.overlay_style, overlays._numbers, overlays.draw_overlays,
+                    overlays.legend_text):
             s.blank(2)
             s.add(*inspect.getsource(obj).rstrip().split("\n"))
         s.blank(2)
@@ -510,7 +523,7 @@ def export_script(
         col_first.setdefault(c, ax)
         col_last[c] = ax
 
-    def emit_cell(ax, members, xvar, title, logy):
+    def emit_cell(ax, members, xvar, title, logy, legend=""):
         heat = [v for v in members if v in heat_vars]
         lines = [v for v in members if v not in heat_vars]
         xs_sample = None
@@ -528,9 +541,23 @@ def export_script(
             if var.only:
                 s.add("globals().update(saved_only)")
 
+        layered = use_layers and any(v.layer for v in members)
+        if layered:
+            s.add("drawn = []  # (layer, what a variable drew)")
+
+        def layer_start():
+            if layered:
+                s.add(f"before = set({ax}.get_children())")
+
+        def layer_end(var):
+            if layered:
+                s.add(f"drawn.append(({var.layer}, [a for a in {ax}.get_children() if a not in before]))")
+
         if heat:
             only_start(heat[0])
+            layer_start()
             _emit_heatmap(s, ax, heat[0], xvar, results, opts)
+            layer_end(heat[0])
             only_end(heat[0])
             if len(heat) > 1:
                 s.add(f"# (also set as heatmap here in the viewer: {', '.join(v.name for v in heat[1:])})")
@@ -538,18 +565,28 @@ def export_script(
         n_handles = 0
         for vi, var in enumerate(lines):
             only_start(var)
-            n_handles += _emit_lines(s, ax, var, vi, len(lines), xvar, xs_sample,
-                                     _sample(var.name, results), opts, style_kw, nfiles)
+            layer_start()
+            if not _emit_rows_as_lines(s, ax, var, xvar, results, style_kw):
+                n_handles += _emit_lines(s, ax, var, vi, len(lines), xvar, xs_sample,
+                                         _sample(var.name, results), opts, style_kw, nfiles)
+            layer_end(var)
             only_end(var)
-        if any(v.display == "lines" for v in lines):
+        if layered:
+            s.add(f"set_layers({ax}, drawn)")
+        if any(v.display in ("lines", "line") for v in lines):
             line_axes.append(ax)
         if lines:
             if not heat and len(lines) <= 3:
                 s.add(f"{ax}.set_ylabel({', '.join(v.name for v in lines)!r})")
         if opts.grid:
             s.add(f"{ax}.grid(True, alpha=0.3)")
-        if opts.legend and 1 < n_handles <= MAX_LEGEND_ENTRIES:
-            s.add(f'{ax}.legend(fontsize="small")')
+        legend = (legend or "auto").lower()
+        own = any((v.label or "").strip() not in ("", "-") for v in members)
+        if legend in ("on", "outside") or (legend == "auto" and opts.legend and (
+                1 < n_handles <= MAX_LEGEND_ENTRIES or (own and n_handles))):
+            where = ', loc="upper left", bbox_to_anchor=(1.02, 1.0)' if legend == "outside" else ""
+            s.add(f"handles = dict(zip(*{ax}.get_legend_handles_labels()[::-1]))  # (one entry per text)",
+                  f'{ax}.legend(handles.values(), handles.keys(), fontsize="small"{where})')
         if logy and lines and not heat:
             s.add(f'{ax}.set_yscale("log")')
         return heat, lines
@@ -725,7 +762,7 @@ def _emit_layout(s, opts, variables, ys, emit_cell, colorbar: bool = False) -> l
 
 
 def _emit_layout_cell(s, opts, emit_cell, ax, p, left, right, xvar, name, split) -> None:
-    emit_cell(ax, left, xvar, f"subplot {name}", opts.logy or bool(p.get("logy")))
+    emit_cell(ax, left, xvar, f"subplot {name}", opts.logy or bool(p.get("logy")), str(p.get("legend", "") or ""))
     if str(p.get("lines", "") or "").strip():
         s.add(f"for err in draw_overlays({ax}, {p['lines']!r}, file_value):  # Lines (x = ..., y = ..., line(...))",
               f"{INDENT}print(err)")
@@ -814,6 +851,30 @@ def _complex_parts(expr: str, sample: np.ndarray, mode: str) -> list[tuple[str, 
     }[mode]
 
 
+def _emit_rows_as_lines(s, ax, var, xvar, results, style_kw) -> bool:
+    """Style "Lines" of ONE 2-D array (the same for all files, e.g. fstack(y)): one line per
+    row, as the viewer draws it. False: not such a value (drawn by _emit_lines)."""
+    from .render import _is_map, _shared_value
+    if var.display != "line":
+        return False
+    shared = _shared_value(var.name, results)
+    if shared is None and len(results) == 1:
+        shared = results[0][1].get(var.name)
+    if not _is_map(shared):
+        return False
+    kw = {k: v for k, v in dict(style_kw).items() if not (k == "ls" and v == "-")}
+    extra = "".join(f", {k}={v!r}" for k, v in kw.items())
+    s.add(f"Z = np.asarray(data[0][{var.name!r}])  # one 2-D array: a line per row",
+          (f"x = np.asarray(data[0][{xvar.name!r}], dtype=float)" if xvar is not None
+           else "x = np.arange(Z.shape[1])"),
+          "if Z.shape[1] != len(x) and Z.shape[0] == len(x):",
+          f"{INDENT}Z = Z.T",
+          "row_colors = colors if len(Z) == len(data) else plt.get_cmap('viridis')(np.linspace(0, 1, len(Z)))",
+          "for k, row in enumerate(Z):",
+          f"{INDENT}{ax}.plot(x, np.real(row), color=row_colors[k]{extra})")
+    return True
+
+
 def _emit_lines(s, ax, var, vi, n_vars, xvar, x_sample, sample, opts, style_kw, nfiles) -> int:
     """Writes the plot call(s) for one Y variable; returns the number of legend entries."""
     if var.display in MARKS:  # a line across the subplot at each value
@@ -863,7 +924,16 @@ def _emit_lines(s, ax, var, vi, n_vars, xvar, x_sample, sample, opts, style_kw, 
             k["alpha"] = 0.6
             if "color" not in k:
                 k["color"] = _Raw("line.get_color()")
-        if nfiles == 1:
+        template = (var.label or "").strip()
+        if template:  # the user's legend text (Plot setup -> Legend)
+            first = not dashed and code == parts[0][0]
+            if template == "-" or not first:
+                k["label"] = "_nolegend_"
+            else:
+                file_code = "labels[i]" if nfiles > 1 else "labels[0]"
+                k["label"] = _Raw(f"legend_text({template!r}, lambda n, v=v: v[n], "
+                                  f"{{'name': {var.name!r}, 'file': {file_code}, 'n': 1}})")
+        elif nfiles == 1:
             k["label"] = _Raw(f'f"{prefix}{core}"') if two_d else prefix + var.name
         elif n_vars > 1 or two_d:
             k["label"] = _Raw(f'f"{prefix}{core} [{{labels[i]}}]"')
@@ -881,6 +951,8 @@ def _emit_lines(s, ax, var, vi, n_vars, xvar, x_sample, sample, opts, style_kw, 
         s.add(f"for k, col in enumerate({ycode}.T):  # one line per column", indent=depth)
         depth += 1
     s.add(*body, indent=depth)
+    if (var.label or "").strip() not in ("", "-"):
+        return 1  # (the same text: one entry - see the legend call)
     return lines_per_file * nfiles
 
 
@@ -903,13 +975,21 @@ def _coordinate_code(name: str, results, nr: int, nc: int):
 
 def _emit_heatmap(s, ax, var, xvar, results, opts) -> None:
     """One 2-D array (render.heat_value) as a heatmap, as the viewer draws it."""
-    from .render import heat_value
-    Z, note = heat_value(var, results)
+    from .render import heat_data
+    Z, note, rows = heat_data(var, results)
     if Z is None:
-        s.add(f"# {var.name}: no 2-D value in the viewer - check compute()")
+        s.add(f"# {var.name}: no 2-D value in the viewer - check compute()" + (f" ({note})" if note else ""))
         return
     nr, nc = Z.shape
     zcode = f"np.asarray(data[0][{var.name!r}])"
+    all_results = results
+    stacked = rows is not results  # Style "Heatmap" of 1-D arrays: one row per file (or group)
+    if stacked:
+        note = None
+        if len(rows) != len(results):  # groups (e.g. fmean(y, by=T)): one row per group
+            s.add(f"all_data, data = data, list({{id(v[{var.name!r}]): v for v in data}}.values())  # one file per group")
+        zcode = f"np.vstack([v[{var.name!r}] for v in data])"
+        results = rows
     if np.iscomplexobj(Z):
         f = {"Phase": "np.angle", "Re": "np.real", "Im": "np.imag"}.get(opts.complex_mode, "np.abs")
         zcode = f"{f}({zcode})"
@@ -952,3 +1032,5 @@ def _emit_heatmap(s, ax, var, xvar, results, opts) -> None:
             s.add(f'{ax}.set_yscale("log")')
     s.add(f"colorbar_beside(mesh, {ax}, {var.name!r})")
     s.add(f"{ax}.set_ylabel({(source or 'row')!r})")
+    if stacked and len(rows) != len(all_results):
+        s.add("data = all_data")

@@ -243,7 +243,10 @@ class Column:
         files = self.files + other.files
         if self.kind == "stack" and other.kind == "stack" and self.pytype == other.pytype and \
                 self.stack.shape[1:] == other.stack.shape[1:] and self.stack.dtype == other.stack.dtype:
-            return Column(files, stack=np.concatenate([self.stack, other.stack]), pytype=self.pytype)
+            out = shm.empty((len(files),) + self.stack.shape[1:], self.stack.dtype)  # (memory limit: maybe a file)
+            out[:len(self.files)] = self.stack
+            out[len(self.files):] = other.stack
+            return Column(files, stack=out, pytype=self.pytype)
         return Column(files, values=self.per_file() + other.per_file())
 
     @staticmethod

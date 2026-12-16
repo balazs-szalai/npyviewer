@@ -6,9 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QLabel, QListView, QMainWindow,
+    QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QLabel, QListView, QMainWindow, QMenu,
     QMessageBox, QInputDialog, QProgressBar, QProgressDialog, QSizePolicy, QSplitter, QToolButton,
     QTreeView, QWidget,
 )
@@ -30,6 +30,10 @@ from .widgets.data_tree import item_texts
 FILE_FILTER = "NumPy files (*.npy *.npz);;All files (*)"
 
 
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def _human_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
@@ -42,8 +46,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = Settings.load()
-        self.evaluator = Evaluator(self.settings.compute_threads)
+        self.evaluator = Evaluator(self.settings.threads())
+        from . import rasterize
+        rasterize.set_workers(self.settings.figure_workers())
         procpool.configure(self.settings.processes())  # helper processes start in the background
+        self._configure_memory()
+        self.quick_every = 1  # File -> Quick look: only every n-th file is opened
         self._job = None
         self._job_meta = ([], None, 0.0)
         self._busy = None  # progress dialog kept open while many files are being set up
@@ -163,7 +171,21 @@ class MainWindow(QMainWindow):
         self.act_packages = act("Install Python &packages…", self.open_packages, None,
                                 "Install extra packages such as scipy into the viewer's Python")
 
+        self.quick_menu = QMenu("&Quick look (every n-th file)", self)
+        self.quick_menu.setToolTipsVisible(True)
+        quick_group = QActionGroup(self)
+        for n in (1, 2, 5, 10, 20, 50, 100):
+            a = QAction("All files" if n == 1 else f"Every {_ordinal(n)} file", self, checkable=True)
+            a.setChecked(n == 1)
+            a.setToolTip("Open only every n-th file of what you open (folders, file lists) - a quick look at a big "
+                         "dataset before processing all of it. Changing it opens the same files again.")
+            a.triggered.connect(lambda _c=False, n=n: self.set_quick_look(n))
+            quick_group.addAction(a)
+            self.quick_menu.addAction(a)
+        self._quick_actions = quick_group
+
         file_menu = self.menuBar().addMenu("&File")
+        file_menu.addMenu(self.quick_menu)
         for a in (self.act_open, self.act_add, self.act_folder, self.act_add_folder, None, self.act_reload,
                   self.act_close_all, None, self.act_export, self.act_export_api, None, self.act_settings, None,
                   self.act_quit):
@@ -219,9 +241,15 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._progress)
         self._progress.hide()
 
+    def _configure_memory(self) -> None:
+        from . import shm
+        shm.configure_spill(self.settings.memory_limit_gb * 1e9, self.settings.spill_folder or None)
+
     def _update_title(self) -> None:
         n = len(self.datasets)
         name = self.datasets[0].path.name if n == 1 else f"{n} files" if n else ""
+        if name and self.quick_every > 1:
+            name += f" (quick look: every {_ordinal(self.quick_every)})"
         self.setWindowTitle(f"{name} - NPY Viewer" if name else "NPY Viewer")
 
     def _update_status(self, seconds: float | None = None) -> None:
@@ -243,6 +271,13 @@ class MainWindow(QMainWindow):
             parts.append(f"loaded in {seconds:.2f} s" + how)
         if self.settings.allow_pickle:
             parts.append("pickle on")
+        if self.quick_every > 1:
+            parts.insert(1, f"QUICK LOOK: every {_ordinal(self.quick_every)} file (File → Quick look)")
+        if self.settings.memory_limit_gb > 0:
+            from . import shm
+            st = shm.stats()
+            if st.get("disk_bytes"):
+                parts.append(f"{_human_size(st['disk_bytes'])} in the spill folder")
         # a permanent field: temporary messages (showMessage) cover it and it comes back
         self._status_label.setText("  •  ".join(parts))
 
@@ -392,6 +427,9 @@ class MainWindow(QMainWindow):
         if not replace:
             already = {d.path.resolve() for d in self.datasets}
             paths = [p for p in paths if p.resolve() not in already]
+        candidates = paths
+        if self.quick_every > 1 and len(paths) > 1:  # File -> Quick look
+            paths = paths[::self.quick_every]
         self._cancel_job()
         new, seconds = self._load_paths(paths)
         try:
@@ -403,7 +441,7 @@ class MainWindow(QMainWindow):
                 self.current = None
                 self.evaluator.forget()
                 self.sources = []
-            self._note_sources(source, paths, new)
+            self._note_sources(source, candidates, new)
             expand = len(self.datasets) + len(new) == 1
             self.datasets.extend(new)
             self.tree.add_datasets(new, expand=expand, progress=self._pump_busy)
@@ -430,19 +468,36 @@ class MainWindow(QMainWindow):
             src = dict(src)
             if src.get("folders"):
                 tops = [Path(f) for f in src["folders"]]
-                mine = [str(p) for p in paths if str(p) in loaded and any(
+                every = [str(p) for p in paths if any(
                     p.parent == t or (src.get("recursive") and t in p.parents) for t in tops)]
             else:
-                mine = [str(p) for p in src.get("paths", []) if str(p) in loaded]
-                src["paths"] = mine
-            src["files"] = mine
-            claimed |= set(mine)
-            if mine:
+                every = [str(p) for p in src.get("paths", [])]
+                src["paths"] = every
+            src["all"] = every  # (all of them, also the ones a quick look left out)
+            src["files"] = [p for p in every if p in loaded]
+            claimed |= set(every)
+            if src["files"]:
                 out.append(src)
-        rest = [str(p) for p in paths if str(p) in loaded and str(p) not in claimed]
+        rest = [str(p) for p in paths if str(p) not in claimed]
         if rest:
-            out.append({"paths": rest, "files": rest})
+            out.append({"paths": rest, "all": rest, "files": [p for p in rest if p in loaded]})
         self.sources = getattr(self, "sources", []) + out
+
+    def set_quick_look(self, n: int) -> None:
+        """File -> Quick look: open only every n-th file (1: all) - the files opened so far
+        are opened again that way (folders as folders)."""
+        for a in self._quick_actions.actions():
+            a.setChecked(a.text() == ("All files" if n == 1 else f"Every {_ordinal(n)} file"))
+        if n == self.quick_every:
+            return
+        self.quick_every = n
+        sources = [dict(src) for src in self.sources]
+        candidates = list(dict.fromkeys(p for src in sources for p in src.get("all", src.get("files", []))))
+        if candidates:
+            self.open_files(candidates, replace=True, source=sources)
+        else:
+            self._update_title()
+            self._update_status()
 
     def reload(self) -> None:
         if not self.datasets:
@@ -941,6 +996,8 @@ class MainWindow(QMainWindow):
             load_kw["encoding"] = self.settings.encoding
         if self.settings.mmap:
             load_kw["mmap"] = True
+        if self.quick_every > 1:
+            load_kw["every"] = self.quick_every
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             name = self.figures.find_same(self._current_figure()) or ""
@@ -1079,20 +1136,29 @@ class MainWindow(QMainWindow):
         self.settings.save()
         self.tree.max_children = self.settings.max_children
         self.detail.set_precision(self.settings.float_precision)
-        self.evaluator.set_workers(self.settings.compute_threads)
+        self.evaluator.set_workers(self.settings.threads())
         procpool.configure(self.settings.processes())
+        if old.figure_processes != self.settings.figure_processes:
+            from . import rasterize
+            rasterize.set_workers(self.settings.figure_workers())
+            self.detail.figure.figure_processes_changed()
         self.act_pickle.blockSignals(True)
         self.act_pickle.setChecked(self.settings.allow_pickle)
         self.act_pickle.blockSignals(False)
         # reload only if something that affects loading or display changed
         if replace(self.settings, load_threads=old.load_threads, remember_plot=old.remember_plot,
-                   compute_threads=old.compute_threads, compute_processes=old.compute_processes,
+                   cores=old.cores, figure_processes=old.figure_processes,
                    lazy_compute=old.lazy_compute, keep_intermediates=old.keep_intermediates,
-                   script_progress=old.script_progress) != old:
+                   script_progress=old.script_progress, remote_figures=old.remote_figures,
+                   memory_limit_gb=old.memory_limit_gb,
+                   spill_folder=old.spill_folder) != old:
             self.reload()
         elif (old.lazy_compute, old.keep_intermediates) != (self.settings.lazy_compute,
                                                              self.settings.keep_intermediates):
             self._update_figure(redraw=False)
+        if (old.memory_limit_gb, old.spill_folder) != (self.settings.memory_limit_gb, self.settings.spill_folder):
+            self._configure_memory()  # (for arrays made from now on)
+            self._update_status()
 
     # --------------------------------------------------------- drag & drop
     def dragEnterEvent(self, event) -> None:

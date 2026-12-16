@@ -30,8 +30,11 @@ def _cells(var) -> list:
 ROLE_LABELS = {"none": "—", "x": "X", "y": "Y", "f": "File value"}
 ROLE_KEYS = list(ROLE_LABELS)
 STYLE_TIP = (
-    "Lines / heatmap: one line per file - and a heatmap for ONE 2-D array, e.g. fstack(y)\n"
-    "  (all files stacked, one row per file) or any 2-D result. x comes from the X, like lines.\n"
+    "Lines / heatmap (automatic): one line per file - and a heatmap for ONE 2-D array, e.g.\n"
+    "  fstack(y) (all files stacked, one row per file) or any 2-D result. x comes from the X.\n"
+    "Lines: always lines - a 2-D array as one line per row (rows along the X).\n"
+    "Heatmap: always a heatmap - a 2-D array, or the 1-D arrays of the files stacked as its\n"
+    "  rows (one row per file; for fmean(y, by=T) one per group).\n"
     "Heatmap, y = <variable>: the rows (or every point) placed at that variable's values:\n"
     "  a number per file (one per row), the same 1-D array for all, or an array per file / a\n"
     "  2-D array giving every point its own position (e.g. a temperature measured with each point).\n"
@@ -42,14 +45,21 @@ STYLE_TIP = (
     "  per file, e.g. a fitted resonance frequency; the same for all files: one line).\n"
     "Fixed lines (x = 5, y = 0, line(...)): Figure → Layout… → Lines."
 )
-COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES = range(8)
-HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Files", "Result"]
-FILES_TIP = (
-    "Which files a Y is drawn for, and how:\n"
-    "Split by <variable>: the subplot becomes one panel per group of files with the\n"
-    "  same value of that variable (e.g. a frequency), titled with the value\n"
-    "Only where <variable>: drawn only for files where that variable is true\n"
-    "  (make one with an expression, e.g. sel = freq1_Hz == 145000)"
+COL_NAME, COL_DEF, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_LAYER, COL_LEG, COL_RES = range(9)
+HEADERS = ["Name", "Definition", "Role", "Row", "Col", "Style", "Layer", "Legend", "Result"]
+LAYER_TIP = (
+    "Drawing order in the subplot: higher layers on top (e.g. lines over a heatmap - or a\n"
+    "heatmap over lines). auto (all 0): heatmaps below lines below vertical / horizontal lines.\n"
+    "Only within one y axis (a second y axis on the right is always drawn over the left one)."
+)
+LEGEND_TIP = (
+    "What the variable's lines are called in the legend (double-click to edit). Empty: automatic.\n"
+    "Text with {values}: any variable with one value for the line's files - for a line per file\n"
+    "that file's values, for fmean(..., by=f1) the group's, e.g.\n"
+    "   mean of psd, f1 = {f1:g} Hz     T = {T:.2f} K     {file}     {name} ({n} files)\n"
+    "{name} = the variable, {file} = the file, {n} = number of files, {auto} = the automatic text;\n"
+    "formats after a colon as in Python (:g, :.3f, :.2e). Lines with the same text share one entry.\n"
+    "-  = not in the legend. Per subplot on / off: Figure -> Layout... -> Legend."
 )
 ERROR_BRUSH = QBrush(QColor(200, 40, 40))
 ROLE_TIP = (
@@ -59,6 +69,24 @@ ROLE_TIP = (
     "file's metadata). Used as the heatmap y axis and to colour lines by file.\n"
     "—: not plotted, but usable in expressions"
 )
+
+class _LayerSpin(QSpinBox):
+    """Plot setup -> Layer: 0 shows as "auto"."""
+
+    def textFromValue(self, value: int) -> str:
+        return "auto" if value == 0 else str(value)
+
+    def valueFromText(self, text: str) -> int:
+        return 0 if text.strip().lower() in ("auto", "") else int(text)
+
+    def validate(self, text, pos):
+        from PySide6.QtGui import QValidator
+        t = text.strip().lower()
+        if t in ("auto", "") or "auto".startswith(t) or t.lstrip("-").isdigit() or t == "-":
+            return QValidator.Acceptable if t not in ("", "-") and (t == "auto" or t.lstrip("-").isdigit()) \
+                else QValidator.Intermediate, text, pos
+        return QValidator.Invalid, text, pos
+
 
 # "where" for placing a new Y: "new_row" (below, in the active column),
 # "new_col" (row 1 of a new column) or a (row, col) tuple. For X: a column number.
@@ -99,8 +127,11 @@ class PlotSetup(QWidget):
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(COL_DEF, QHeaderView.Stretch)
-        self.table.horizontalHeaderItem(COL_FILES).setToolTip(FILES_TIP)
-        for c in (COL_NAME, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_FILES, COL_RES):
+        self.table.horizontalHeaderItem(COL_LAYER).setToolTip(LAYER_TIP)
+        self.table.horizontalHeaderItem(COL_LEG).setToolTip(LEGEND_TIP)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._row_menu)
+        for c in (COL_NAME, COL_ROLE, COL_ROW, COL_COL, COL_STYLE, COL_LAYER, COL_RES):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellDoubleClicked.connect(self._on_double_click)
@@ -388,6 +419,11 @@ class PlotSetup(QWidget):
             def_item.setToolTip("Double-click to edit" if var.is_expr else var.definition())
             res_item = QTableWidgetItem("")
             res_item.setFlags(res_item.flags() & ~Qt.ItemIsEditable)
+            leg_item = QTableWidgetItem(var.label)
+            leg_item.setToolTip(LEGEND_TIP)
+            if var.role != "y":
+                leg_item.setFlags(leg_item.flags() & ~Qt.ItemIsEditable & ~Qt.ItemIsEnabled)
+            self.table.setItem(row, COL_LEG, leg_item)
             self.table.setItem(row, COL_NAME, name_item)
             self.table.setItem(row, COL_DEF, def_item)
             self.table.setItem(row, COL_RES, res_item)
@@ -439,7 +475,9 @@ class PlotSetup(QWidget):
             choices = self._style_choices(var)
             for label, _ in choices:
                 style.addItem(label)
-            current = (var.display, var.heat_y if var.display in ("lines", "heatmap_proj") else "")
+            current = (var.display, var.heat_y if var.display in ("lines", "heatmap", "heatmap_proj") else "")
+            if current[0] == "lines" and current[1]:  # (older setups: "Heatmap, y = ..." was this)
+                current = ("heatmap", current[1])
             keys = [k for _, k in choices]
             style.setCurrentIndex(keys.index(current) if current in keys else 0)
             style.setEnabled(var.role == "y")
@@ -450,45 +488,41 @@ class PlotSetup(QWidget):
             style.currentIndexChanged.connect(lambda i, v=var, k=keys: self._on_display(v, *k[i]))
             self.table.setCellWidget(row, COL_STYLE, style)
 
-            files = QToolButton()
-            files.setText(self._files_text(var))
-            files.setToolTip(FILES_TIP)
-            files.setPopupMode(QToolButton.InstantPopup)
-            files.setEnabled(var.role == "y")
-            menu = QMenu(files)
-            menu.aboutToShow.connect(lambda m=menu, v=var: self._fill_files_menu(m, v))
-            files.setMenu(menu)
-            self.table.setCellWidget(row, COL_FILES, files)
+            layer = _LayerSpin()
+            layer.setRange(-20, 20)
+            layer.setValue(var.layer)
+            layer.setEnabled(var.role == "y")
+            layer.setToolTip(LAYER_TIP)
+            layer.valueChanged.connect(lambda n, v=var: self._on_layer(v, n))
+            self.table.setCellWidget(row, COL_LAYER, layer)
         self.table.blockSignals(False)
         self.hint.setVisible(not self.vars)
         self.message.clear()
 
-    @staticmethod
-    def _files_text(var: Variable) -> str:
-        parts = ([f"split: {var.split}"] if var.split else []) + ([f"only: {var.only}"] if var.only else [])
-        return " \u00b7 ".join(parts) or "all"
+    def _on_layer(self, var: Variable, n: int) -> None:
+        var.layer = int(n)
+        self.changed.emit()
 
-    def _fill_files_menu(self, menu: QMenu, var: Variable) -> None:
-        menu.clear()
-        others = [v.name for v in self.vars if v is not var]
-        for title, attr, none_label in (("Split into panels by", "split", "No split"),
-                                        ("Only files where … is true", "only", "All files")):
-            menu.addSection(title)
-            current = getattr(var, attr)
-            for label, value in [(none_label, "")] + [(n, n) for n in others]:
-                a = menu.addAction(label)
-                a.setCheckable(True)
-                a.setChecked(current == value)
-                a.triggered.connect(lambda _=False, v=var, at=attr, val=value: self._on_files(v, at, val))
-            if current and current not in others:
-                a = menu.addAction(f"{current} (missing)")
-                a.setCheckable(True)
-                a.setChecked(True)
-        menu.addSeparator()
-        menu.addAction("Help…").triggered.connect(lambda: self.helpRequested.emit("groups"))
+    def _row_menu(self, pos) -> None:
+        """Right-click on a variable: (older setups) remove its former Files setting -
+        split into panels / only some files; groups are now made with Layout -> repeat
+        per group, selections with expressions (fmean(y, by=...), where(...), ...)."""
+        row = self.table.rowAt(pos.y())
+        if not 0 <= row < len(self.vars):
+            return
+        var = self.vars[row]
+        menu = QMenu(self)
+        for attr, text in (("split", "split into panels by"), ("only", "only files where")):
+            value = getattr(var, attr)
+            if value:
+                menu.addAction(f"Remove the old setting: {text} {value}").triggered.connect(
+                    lambda _=False, v=var, a=attr: self._clear_old(v, a))
+        if menu.isEmpty():
+            return
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
-    def _on_files(self, var: Variable, attr: str, value: str) -> None:
-        setattr(var, attr, value)
+    def _clear_old(self, var: Variable, attr: str) -> None:
+        setattr(var, attr, "")
         QTimer.singleShot(0, self._rebuild)
         self.changed.emit()
 
@@ -567,13 +601,13 @@ class PlotSetup(QWidget):
 
     def _style_choices(self, var: Variable) -> list[tuple[str, tuple[str, str]]]:
         """(label, (display, heat_y)) entries for the Style combo of `var`."""
-        choices = [("Lines / heatmap", ("lines", ""))]
+        choices = [("Lines / heatmap", ("lines", "")), ("Lines", ("line", "")), ("Heatmap", ("heatmap", ""))]
         names = [v.name for v in self.vars if v is not var and v.role != "x"]
         if var.heat_y and var.heat_y not in names:
             names.append(var.heat_y)
         choices += [(f"Heatmap, y = {n}" + (" (missing)" if all(v.name != n for v in self.vars) else ""),
-                     ("lines", n)) for n in names]
-        heat_y = var.heat_y if var.display in ("lines", "heatmap_proj") else ""
+                     ("heatmap", n)) for n in names]
+        heat_y = var.heat_y if var.display in ("lines", "heatmap", "heatmap_proj") else ""
         choices.append(("Heatmap + projections" + (f", y = {heat_y}" if heat_y else ""), ("heatmap_proj", heat_y)))
         choices += [("Vertical lines (x = value)", ("vlines", "")), ("Horizontal lines (y = value)", ("hlines", ""))]
         return choices
@@ -588,6 +622,12 @@ class PlotSetup(QWidget):
             self._edit_expression(self.vars[row])
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == COL_LEG and 0 <= item.row() < len(self.vars):
+            var = self.vars[item.row()]
+            if item.text() != var.label:
+                var.label = item.text()
+                self.changed.emit()
+            return
         if item.column() != COL_NAME or not (0 <= item.row() < len(self.vars)):
             return
         var = self.vars[item.row()]

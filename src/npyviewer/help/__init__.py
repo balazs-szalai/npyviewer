@@ -145,7 +145,7 @@ _t("inspect", "Inspecting data: Info, Table, Quick plot", "info table quick plot
 <p>The <b>Figure</b> tab stays as it is while you click around in the tree.</p>
 """),
 
-_t("setup", "Plot setup: variables and roles", "plot setup variables role x y file value row col style result table rename order", """
+_t("setup", "Plot setup: variables and roles", "plot setup variables role x y file value row col style result table rename order legend label name text entry", """
 <h1>Plot setup: variables and roles</h1>
 <p>The Plot setup panel lists the <b>variables</b> of your figure. A variable is either an item from the files
 (<i>file: meta / T_K</i>) or a computed <a href="topic:expressions">expression</a>.</p>
@@ -157,11 +157,24 @@ _t("setup", "Plot setup: variables and roles", "plot setup variables role x y fi
 <tr><td>Role</td><td><b>X</b> &ndash; x axis of a column &bull; <b>Y</b> &ndash; drawn &bull;
   <b>File value</b> &ndash; one number per file &bull; <b>&mdash;</b> &ndash; only for expressions.</td></tr>
 <tr><td>Row, Col</td><td>Which subplot a Y goes to (<a href="topic:layout">Layout</a>); Col also for X.</td></tr>
-<tr><td>Style</td><td><b>Lines</b> (one per file; averages over files are expressions like <code>fmean(y, x)</code>,
-  see <a href="topic:multi">Several files</a>); a 2-D value (e.g. <code>fstack(y)</code>) is a <b>heatmap</b>, with
-  its y positions chosen here too (<a href="topic:heatmaps">Heatmaps</a>).</td></tr>
-<tr><td>Files</td><td>For a Y: all files, <b>split</b> into one panel per group, or <b>only</b> the files where a
-  variable is true (<a href="topic:groups">Working with groups</a>).</td></tr>
+<tr><td>Style</td><td><b>Lines / heatmap</b> (automatic): one line per file (averages over files are expressions
+  like <code>fmean(y, x)</code>, see <a href="topic:multi">Several files</a>), and a <b>heatmap</b> for one 2-D value
+  (e.g. <code>fstack(y)</code>). <b>Lines</b>: always lines &ndash; a 2-D array as one line per row.
+  <b>Heatmap</b>: always a heatmap &ndash; a 2-D array, or the files' 1-D arrays stacked as its rows; its y
+  positions are chosen here too (<i>Heatmap, y = &hellip;</i>, <a href="topic:heatmaps">Heatmaps</a>).
+  Also vertical / horizontal lines at values.</td></tr>
+<tr><td>Layer</td><td>Drawing order of a Y within its subplot: higher layers on top &ndash; e.g. lines over a heatmap
+  (the default anyway) or a heatmap over lines, a fitted curve over the data. <i>auto</i> (all 0): heatmaps below
+  lines below vertical / horizontal lines. Only within one y axis: a second y axis (right) is drawn over the
+  left one.</td></tr>
+<tr><td>Legend</td><td>What a Y's lines are called in the legend (double-click). Empty: automatic
+  (for <code>fmean(psd, by=f1)</code>: <i>m, f1 = 145000 (20 files)</i>). A text with <b>{values}</b>: any variable
+  with one value for the line's files &ndash; for a line per file that file's values, for a group line the group's:
+  <code>mean of psd, f1 = {f1:g} Hz</code>, <code>T = {T:.2f} K</code>, <code>{file}</code>,
+  <code>{name} ({n} files)</code>, <code>{auto}</code> (the automatic text). Formats after a colon as in Python
+  (<code>:g</code>, <code>:.3f</code>, <code>:.2e</code>). Lines with the same text share one legend entry;
+  <code>-</code> leaves the variable out of the legend. On / off / outside per subplot: Layout&hellip; &rarr;
+  Legend.</td></tr>
 <tr><td>Result</td><td>Shape and dtype for the file selected in the tree, or the error. With several files,
   <i>&#9888; 3/40 files</i> means it failed in 3 files &ndash; hover for details.</td></tr>
 </table>
@@ -212,10 +225,9 @@ _t("expressions", "Expressions (computed variables)", "expression compute formul
 <tr><td><code>max(abs(fft.rfft(signal)))</code></td><td>one number per file derived from the data</td></tr>
 <tr><td><code>signal - fmean(signal)</code></td><td>every file minus the average of all files</td></tr>
 <tr><td><code>fmean(signal, by=folder)</code></td><td>the average of every run (folder)</td></tr>
-<tr><td><code>folder == "run_3"</code></td><td>true for the files of one run &ndash; for <i>Files &rarr; Only where</i> or
-<code>where=</code></td></tr>
+<tr><td><code>folder == "run_3"</code></td><td>true for the files of one run &ndash; for <code>where=</code></td></tr>
 <tr><td><code>np.shape(signal) == (10000,)</code></td><td>true for complete files &ndash; leaves out a half-written last
-file (<code>where=</code>, <i>Only where</i>)</td></tr>
+file (<code>where=</code>)</td></tr>
 </table>
 <p>Expressions are evaluated for every file (many at once where possible, see <a href="topic:speed">Speed</a>).
 Your own functions go into <b>Tools &rarr; User functions</b> (<a href="topic:user">User functions</a>).</p>
@@ -242,7 +254,7 @@ same kind of quantity; off by default.</p>
 groups, use <a href="topic:freelayout">Figure &rarr; Layout&hellip;</a>.</p>
 """),
 
-_t("freelayout", "Free subplot layouts (Layout…)", "layout mosaic grid span nested subplot lines overlay vertical horizontal axvline axhline reference line band span several x variables different x axis per subplot title label limits range log aspect equal second y axis twin right axis share sharing group subplots arrangement repeat per group copies subsubplots block template", """
+_t("freelayout", "Free subplot layouts (Layout…)", "layout mosaic grid span nested subplot legend outside block title suptitle separate figures parallel lines overlay vertical horizontal axvline axhline reference line band span several x variables different x axis per subplot title label limits range log aspect equal second y axis twin right axis share sharing group subplots arrangement repeat per group copies subsubplots block template", """
 <h1>Free subplot layouts</h1>
 <p>Beyond rows and columns: <b>Figure &rarr; Layout&hellip;</b> describes the arrangement as a small text grid.
 Every name is one subplot; repeating a name makes it span cells; <code>.</code> leaves a cell empty:</p>
@@ -295,6 +307,24 @@ value</i>. A number per file gives a line at every distinct value.</p>
 <p class="tip">Data-driven lines can also be a variable of their own: in the Plot setup, Style <b>Vertical
 lines</b> / <b>Horizontal lines</b> draws a line across the subplot at each of the variable's values (one per file,
 coloured like the file's lines, or one line when all files have the same value).</p>
+<h2>Legend per subplot</h2>
+<p>The <b>Legend</b> column: <i>auto</i> (as the figure's Legend option: shown when it helps and is not too long),
+<i>on</i> (always), <i>off</i>, or <i>outside</i> (right of the plot). What the entries say: Plot setup &rarr;
+Legend.</p>
+<h2>A title over a whole block</h2>
+<p>In the table below the grid, <b>Title of the whole block</b> puts a title over a split subplot
+(<code>G = a b / c c</code>) &ndash; over every copy of it if it is repeated &ndash; or, in the
+<i>(whole layout)</i> row, over the whole figure (or over every copy of the layout repeated per group). Values work
+as in legends: <code>{group}</code> (the copy's group, e.g. <i>f1 = 145000</i>), <code>{n}</code> (its number of
+files) and any variable with one value for the copy's files: <code>resonance at {f1/1e3:.1f} kHz ({n} sweeps)</code>.
+A copy with a title of its own no longer repeats the group in its subplots' titles.</p>
+<h2>Separate figures per group (in parallel)</h2>
+<p>For the whole layout repeated per group, <b>Separate figures</b> draws every copy as a figure of its own, side by
+side in the window: they are built and drawn in parallel by several figure processes (Settings &rarr; <i>Figure processes</i>, default 4) &ndash; with dozens of copies much faster than one big figure, whose layout gets slow with many subplots. Each
+figure has its own zoom and pan; the toolbar's home / back / forward / pan / zoom act on all of them. Not shared
+between the copies then: axis ranges and the colour bar (each figure has its own). Saving as PNG / JPEG puts them
+together into one picture; PDF / SVG save one file per copy. (Needs Settings &rarr; Draw figures in a separate
+process.)</p>
 <h2>Repeating the layout for every group of files</h2>
 <p>The <b>whole layout</b> can be drawn once <b>per group of files</b>: the groups are the outer structure, and
 inside every copy the subplots are arranged as in the grid. In <b>Repeat per group</b> below the grid, choose for
@@ -356,11 +386,21 @@ column says <i>&#9888; k/n files</i> and the subplot lists the errors.</p>
 
 _t("heatmaps", "Heatmaps", "heatmap colormap image rows fstack stack 2d array temperature y axis positions mesh pcolormesh per point coordinates equal height fill gaps same y duplicates average median split robust log colour projections projection tomography marginal", """
 <h1>Heatmaps</h1>
-<p>A heatmap is drawn for <b>one 2-D array</b>, by itself &ndash; no special style: give a Y variable a 2-D value
-and the Style <b>Lines / heatmap</b> shows it as a heatmap. The usual source is
-<code>fstack(y)</code>: all ticked files stacked, one row per file
-(<a href="topic:overfiles">Functions over all files</a>). Any other 2-D result works too, and so does the 2-D
+<p>A heatmap is drawn for <b>one 2-D array</b>: give a Y variable a 2-D value and the Style <b>Lines / heatmap</b>
+(automatic) shows it as a heatmap. The usual source is <code>fstack(y)</code>: all ticked files stacked, one row per
+file (<a href="topic:overfiles">Functions over all files</a>). Any other 2-D result works too, and so does the 2-D
 array of a single file.</p>
+<p>Explicitly: the Style <b>Heatmap</b> always draws a heatmap &ndash; also of a 1-D array per file (e.g.
+<code>psd</code> itself): the files are stacked as its rows, as with <code>fstack</code>; for a value per group
+(<code>fmean(psd, by=T)</code>) one row per group, at the group's y. The Style <b>Lines</b> always draws lines
+&ndash; a 2-D array as one line per row (rows along the X), e.g. <code>fstack(psd)</code> as all the files'
+curves, coloured by file.</p>
+<h2>Lines over a heatmap</h2>
+<p>Put a heatmap and line variables in the same subplot: the lines are drawn over it (e.g. the files' curves, a fit, or a
+ridge you computed, in the heatmap's coordinates). The
+<b>Layer</b> column of the Plot setup sets what is on top: higher layers over lower ones &ndash; e.g. layer 1 for
+the heatmap puts it over the lines. Lines in the same coordinates as the heatmap's x and y land at the right
+place. Fixed lines (<code>x = 5</code>, <code>line(...)</code>) are also possible with Layout&hellip; &rarr; Lines.</p>
 <p><img src="heatmap.png"></p>
 <h2>Where the points go: x and y</h2>
 <ul>
@@ -376,7 +416,7 @@ of every point, the map shows the response over the real frequency and temperatu
 Files with different frequency grids are fine this way.</li>
 <li>Very large maps with per-point positions are drawn as block means of at most about 1500 &times; 2000 cells
 (more cannot be seen anyway); zoom works as usual.</li>
-<li>Groups: <code>fstack(y, by=T)</code> gives one array per group &ndash; split the subplot by the group
+<li>Groups: <code>fstack(y, by=T)</code> gives one array per group &ndash; repeat the subplot per group
 (<a href="topic:groups">Working with groups</a>) to see each.</li>
 </ul>
 <h2>Heatmap + projections</h2>
@@ -454,9 +494,10 @@ _t("options", "Figure options", "figure options grid legend log style markers co
 <p>Whether tick labels, titles and colour bars collide depends on the figure's final size &ndash; and the window is
 rarely the size the figure is saved at. So:</p>
 <ul>
-<li><b>Size</b>: <i>Window</i> (as large as the window), <i>Auto (as large as needed)</i> (starts at the window's
-size and grows until the texts fit &ndash; up to 4 times larger; shown scaled to fit, and the status menu says how
-large it became), a page size (1 column 8.6 cm, 2 columns 17.8 cm, A4 width,
+<li><b>Size</b>: <i>Window</i> (as large as the window), <i>Auto (as large as needed)</i> (the size the subplots
+naturally want &ndash; about 3.4 &times; 2.8 inches each, at least 6.4 &times; 4.8 for one plot &ndash; grown further
+until no text is squeezed, collides or is cut off, without a size limit; shown at that size, 100 px per inch, with
+scroll bars, the view zoom shows more of it at once; with separate figures per group each one gets its own size), a page size (1 column 8.6 cm, 2 columns 17.8 cm, A4 width,
 slide 16:9, poster panel) or <i>Custom</i> (width &times; height in cm). With a page size the window shows exactly
 that page, scaled to fit: text, ticks and spacing look as in the saved image (toolbar &rarr; save) and in the
 exported script, which gets the same size.</li>
@@ -473,7 +514,9 @@ grows instead of the text getting smaller): crowded tick labels get a shorter
 number format (&times;10<sup>n</sup>) and fewer ticks, or are rotated; a &times;10<sup>n</sup> factor that collides
 moves into the axis label; a legend that covers its plot gets smaller or is left out; if texts of different subplots
 still collide, all text gets a little smaller. The button's menu lists what was done. What is left is shown in red.</li>
-<li><b>View</b> &minus; / % / +: zoom the view of the figure (also <b>Ctrl + mouse wheel</b>, around the mouse); the
+<li><b>View</b> &minus; / % / +: zoom the view of the figure (also <b>Ctrl + mouse wheel</b>, around the mouse; click
+the % to go back to 100 %); <b>&harr;</b> zooms so that the figure's width fills the window, <b>&varr;</b> its height,
+<b>&#x2922;</b> the whole figure &ndash; handy for long or tall figures (Size <i>Auto</i>, separate figures); the
 scroll bars and the mouse wheel move around in a large figure, a click on the % goes back to 100 % (fit). The figure
 itself keeps its size &ndash; only the view gets closer. matplotlib's own zoom and pan in the toolbar still move the
 data inside the plots.</li>
@@ -512,7 +555,7 @@ Axis names are readable: <code>ax_r2c1</code> is row 2, column 1.</p>
 files a few times: first to collect the values, then with the averages).</p>
 """),
 
-_t("speed", "Speed and large datasets", "performance speed fast slow memory out of memory lazy intermediate cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise processes multiprocessing helper shared memory gil", """
+_t("speed", "Speed and large datasets", "performance speed fast slow memory out of memory limit spill swap ssd quick look every nth lazy intermediate cache caching parallel threads cores progress cancel large big gigabyte compute recompute many small files batch stacked element-wise processes multiprocessing helper shared memory gil", """
 <h1>Speed and large datasets</h1>
 <h2>One result per variable, only what changed is computed</h2>
 <p>Every variable has <b>one result for all loaded files</b>: a stacked array with one row per file where the files
@@ -542,15 +585,15 @@ so changing a parameter back is instant. Costs memory (at most 24 earlier result
 </ul>
 <h2>Many cores</h2>
 <p>Files &ndash; and, within a file, expressions that do not depend on each other &ndash; are computed at the same
-time by a pool of threads (<a href="topic:settings">Settings</a> &rarr; <i>Parallel computing</i>, default: all
-cores). Threads share the data without copying it, and NumPy works outside Python's interpreter lock during
+time by a pool of threads (<a href="topic:settings">Settings</a> &rarr; <i>Computing on</i> N cores, default
+<i>auto</i>: all cores but one). Threads share the data without copying it, and NumPy works outside Python's interpreter lock during
 heavy operations, so large arrays really use the cores. Very cheap operations on small arrays gain less.</p>
 <h2>Helper processes: Python work on all cores</h2>
 <p>Work that is Python rather than NumPy &ndash; an expression computed file by file (a fit per file, a loop, a
 comprehension, a user function without <code>@elementwise</code>/<code>@rowwise</code>), or once per group &ndash;
 holds Python's interpreter lock, so threads can only take turns. For that NPY Viewer starts <b>helper
-processes</b> (<a href="topic:settings">Settings</a> &rarr; <i>Per-file Python work</i>, default: one per core but
-one), each with its own Python. They start in the background when the viewer opens.</p>
+processes</b>, each with its own Python &ndash; as many as threads (the same setting, <i>Computing on</i> N cores;
+1 core: no helper processes). They start in the background when the viewer opens.</p>
 <ul>
 <li>The data is not copied to them: the stacked file data and the results of batched expressions live in
 <b>shared memory</b>, and a helper reads its rows in place. Results of the same shape are written by the helpers
@@ -609,6 +652,26 @@ element-wise, along rows, over all files, or per file) &ndash; the place to look
 expected. If you
 change something meanwhile, the outdated computation stops and the new one starts &ndash; values that were already
 finished are kept and not computed again.</p>
+<h2>Drawing in a process of its own</h2>
+<p>By default (Settings &rarr; <i>Draw figures in a separate process</i>) matplotlib builds and draws the figure in
+a <b>figure process</b>: the window never waits for it, not even for a figure that takes minutes &ndash; the plot
+setup, the Layout window and everything else keep reacting. The window only shows the picture the process sends
+(zooming the view stretches the last one until the new one arrives) and passes on the mouse and keyboard, so
+matplotlib's zoom, pan, home, back, forward and keys (h, p, o, c, v, g, l, &hellip;) work as before. The data is not
+copied to it: the stacked arrays are in shared memory. A layout repeated per group can also be drawn as
+<b>separate figures</b>, in several such processes at once (Layout&hellip; &rarr; Separate figures). The toolbar's
+<i>Configure subplots</i> and <i>Edit axes</i> dialogs of matplotlib are not available this way (Layout&hellip; and
+the figure options do that); switching the setting off brings them back (after a restart).</p>
+<h2>Figure processes and memory</h2>
+<p>Every process with matplotlib &ndash; a figure process, or a helper drawing images of heatmaps and very many
+lines &ndash; needs a few hundred MB of memory, even with little data. So they start <b>only when needed</b> (the
+first figure process at the first plot, the drawing helpers at the first figure that needs them; that first figure
+takes a moment longer), and end again when unused: drawing helpers after two idle minutes, the extra figure
+processes of separate figures two minutes after going back to a single figure. How many there are at most is
+one setting, <a href="topic:settings">Settings</a> &rarr; <i>Figure processes</i> (default 4): it is the number of
+separate figures drawn at the same time, and the number of drawing helpers. Many plots (dozens of separate
+figures): more; few plots of big data: fewer, which leaves the memory to the data. It is independent of
+<i>Computing on</i> N cores (computing the variables).</p>
 <h2>Memory: only what the figure needs</h2>
 <p>With many files every variable is a big array, so by default (Settings &rarr; Memory):</p>
 <ul>
@@ -623,6 +686,25 @@ memory; the peak is lower too, since each intermediate is freed as soon as the n
 memory. Turn on <i>Keep intermediate results in memory</i> when you edit a long chain and have the memory.</li>
 <li>The file data itself (items of the files) is always kept &ndash; it is the loaded data.</li>
 </ul>
+<h2>Memory limit: datasets larger than the RAM</h2>
+<p><b>Settings &rarr; Memory limit</b> (default: no limit). When the viewer's large arrays &ndash; the loaded
+data's stacks and the results &ndash; reach the limit, further ones are made as files in the <b>spill folder</b>
+(choose a fast SSD; default: the system's temporary folder) and mapped into memory. Everything works as before,
+also in the helper processes; the operating system keeps the parts in use in RAM and the rest in the file. That is
+much faster than Windows swapping (which writes everything, also what is used again soon), and a dataset larger
+than the RAM can be opened and computed. The status bar shows how much is in the spill folder. The files are
+deleted when no longer needed (or, after a crash, at the next start). Choose the limit below the RAM you can give
+the viewer, e.g. 20 GB of 32 GB: the rest is needed for the program, the figure and temporary values.</p>
+<p>With many files, loading in the helper processes (the default with many cores) puts every file straight into
+those arrays, so even loading stays within the limit.</p>
+<h2>Quick look: every n-th file</h2>
+<p><b>File &rarr; Quick look</b> opens only every 2nd, 5th, 10th, &hellip; file of what you open &ndash; folders and
+file lists &ndash; for a first look at a big dataset: set up the figure on a tenth of the files, then switch back
+to <i>All files</i> (the same folders are opened again, completely). The title and status bar say when a quick look
+is on, and an exported NPY Viewer script keeps it (<code>every=10</code>; remove it for all files).</p>
+<h2>Closing</h2>
+<p>When the viewer closes, its helper processes are ended at once &ndash; also busy ones; if the viewer itself is
+killed or crashes, they notice within half a second and end themselves.</p>
 <p>In scripts, a <code>Session</code> computes only what you ask for and keeps results only while you hold them:
 <code>r = s["r"]</code> stays (and is used again by later steps); results nobody holds are freed and computed
 again when needed (<code>nv.open(..., keep_intermediates=True)</code> keeps everything).</p>
@@ -632,11 +714,12 @@ again when needed (<code>nv.open(..., keep_intermediates=True)</code> keeps ever
 on screen that looks exactly like the full line, but is many times faster. Zooming in shows more detail, down to
 the real points.</li>
 <li><b>Many files' lines</b> of a variable are drawn as one object; with very many (thousands of lines), they are
-drawn by <b>helper processes on all cores</b> (<i>Drawing 13000 lines on 12 cores&hellip; Cancel</i>) and shown as
+drawn by <b>drawing helper processes</b> (<i>Drawing 13000 lines in 4 processes&hellip; Cancel</i>;
+how many: Settings &rarr; <i>Figure processes</i>) and shown as
 one image in the live figure, drawn again after zooming, panning or resizing. The window stays usable meanwhile.</li>
 <li><b>Heatmaps</b> whose rows share one x grid are drawn as an image (fast at any size). Big heatmaps
-(and many of them, e.g. one per group) are drawn by the <b>helper processes</b>, each split into strips over
-the cores, only at the resolution the plot has on screen (<i>Drawing heatmaps on 31 cores&hellip;</i>), and drawn
+(and many of them, e.g. one per group) are drawn by these <b>drawing helpers</b>, each split into strips,
+only at the resolution the plot has on screen (<i>Drawing heatmaps in 4 processes&hellip;</i>), and drawn
 again after zooming or panning. Saving with the toolbar draws them again at the saved file's resolution.</li>
 <li><b>The subplots' places are kept</b> after the figure is laid out: redraws after zooming, panning or new
 images skip matplotlib's layout, often the slowest part with dozens of subplots. Changing the figure's size
@@ -735,19 +818,13 @@ Type a Python expression (e.g. <code>[146000, 90, 800]</code>); an empty cell us
 recomputes what depends on it, and the figure updates. The values are stored in the variable that uses
 <code>gparam</code>, so they are saved with the plot setup, in saved figures and in exported scripts. Groups whose
 files are not ticked keep their values (shown grey).</p>
-<h2>In the figure: Plot setup &rarr; Files</h2>
-<p>The <b>Files</b> column of every Y variable chooses which files it is drawn for:</p>
-<ul>
-<li><b>Split into panels by &lt;variable&gt;</b>: its subplot becomes one panel per group (in a small grid inside the
-subplot, titled e.g. &ldquo;freq1_Hz = 145000&rdquo;); each panel shows only that group's files.
-Whether the panels share x and y is set by the figure options <i>Panels share x / y</i> (not the y of heatmaps). Works with the Row/Col grid and with
-<a href="topic:freelayout">free layouts</a> (the panels then take the subplot's title, limits and second y axis).
-</li>
-<li><b>Only files where &lt;variable&gt; is true</b>: drawn just for those files. Make the condition with an
-expression, e.g. <code>sel = freq1_Hz == 145000</code>, and put the variable in its own subplot &ndash; this way you
-place groups by hand.</li>
-</ul>
-<p>Lines, averages and heatmaps all respect the split and the filter.</p>
+<h2>In the figure: one subplot or figure per group</h2>
+<p>To see the groups side by side, repeat a subplot or the whole layout for every group (Layout&hellip; &rarr;
+<i>Repeat</i>, see below), or draw <code>fmean(y, by=freq)</code> &amp; co. in one subplot (one line per group). To draw
+only some files, select them in the expression: <code>fmean(y, where=freq == 145000)</code>,
+<code>where(freq == 145000, y, nan)</code>. (Setups saved with the former <i>Files</i> column &ndash; split into
+panels / only some files &ndash; still draw as before; right-click the variable in the Plot setup to remove that
+setting.)</p>
 <h2>Choosing which groups are shown</h2>
 <p>Panels and repeated copies are made for every value of the group variable among the ticked files. Files whose
 value is <code>None</code> are left out, so the group variable itself chooses the groups:</p>
@@ -786,14 +863,18 @@ if __name__ == "__main__":      # needed: the helper processes start the script 
 </pre>
 <h2>The session</h2>
 <table>
-<tr><td><code>nv.open(files, recursive=False, allow_pickle=None, processes=None, threads=None, progress=False)</code></td>
-<td>loads the files; options left at None use the viewer's settings</td></tr>
+<tr><td><code>nv.open(files, recursive=False, allow_pickle=None, processes=None, threads=None, progress=None,
+every=1, memory_limit=None, spill_folder=None)</code></td>
+<td>loads the files; options left at None use the viewer's settings. <code>every=10</code>: only every 10th file (a
+quick look); <code>memory_limit=20</code>: GB, beyond that large arrays go to files in the spill folder (see
+Speed &rarr; Memory limit; also <code>nv.set_memory_limit(gb, folder)</code>)</td></tr>
 <tr><td><code>s.add(more)</code></td><td>loads more files</td></tr>
 <tr><td><code>s.define(name, definition, role=..., subplot=..., style=...)</code>, <code>s.define(a=..., b=...)</code></td>
 <td>a variable: an expression, or <code>"file: a / b / [0]"</code> for an item of the files (as the Plot setup shows it).
 Options as in the Plot setup: role (<code>"x"</code>, <code>"y"</code>, <code>"file value"</code>), subplot (a layout
-name; for an X also a list), axis, style (<code>"lines"</code>, <code>"heatmap_proj"</code>, <code>"vlines"</code>,
-<code>"hlines"</code>), heat_y, split, only</td></tr>
+name; for an X also a list), axis, style (<code>"lines"</code> = automatic, <code>"line"</code> = always lines,
+<code>"heatmap"</code> = always a heatmap, <code>"heatmap_proj"</code>, <code>"vlines"</code>, <code>"hlines"</code>),
+heat_y, label, layer (drawing order: higher on top)</td></tr>
 <tr><td><code>s[name]</code></td><td>the result: the value itself when it is the same for all files (fmean, fstack, constants);
 else all files' values stacked (row k = file k), or a list. Raises <code>VariableError</code> if it failed for a file</td></tr>
 <tr><td><code>s.per_file(name)</code>, <code>s.errors(name)</code></td><td>one value per file (Exceptions where it failed); the failures</td></tr>
@@ -891,11 +972,12 @@ _t("settings", "Settings", "settings preferences pickle ask mmap memory map larg
 <tr><td>Pickle encoding</td><td><code>latin1</code> for files pickled with Python 2.</td></tr>
 <tr><td>Max items per tree node</td><td>Containers with more items show &ldquo;&hellip; N more&rdquo;.</td></tr>
 <tr><td>Float precision</td><td>Digits in the Table and Info tabs.</td></tr>
-<tr><td>Parallel computing</td><td>How many threads compute the plot variables (default <i>auto</i>: one per CPU
-  core). See <a href="topic:speed">Speed and large datasets</a>.</td></tr>
-<tr><td>Per-file Python work</td><td>How many helper processes compute what threads cannot share (expressions file
-  by file, fits, loops) and load many files (default <i>auto</i>: one per core but one; 0 = threads only). See
-  <a href="topic:speed">Speed and large datasets</a>.</td></tr>
+<tr><td>Computing on</td><td>How many cores compute the plot variables and load many files: as many threads and
+  helper processes (for what threads cannot share: expressions file by file, fits, loops). Default <i>auto</i>: all
+  cores but one; 1 = threads only. See <a href="topic:speed">Speed and large datasets</a>.</td></tr>
+<tr><td>Figure processes</td><td>How many processes with matplotlib there may be (each a few hundred MB, started
+  only when needed): separate figures drawn at the same time, and helpers drawing big heatmaps / very many lines.
+  Default 4. See <a href="topic:speed">Speed</a> &rarr; Figure processes and memory.</td></tr>
 <tr><td>Parallel file loading</td><td>How many files are read at the same time (default 8; 1 = one after another).
   Much faster for many files on network or ssh-mounted folders, where every file costs a few round trips &ndash;
   try 16&ndash;32 there.</td></tr>
@@ -906,6 +988,12 @@ _t("settings", "Settings", "settings preferences pickle ask mmap memory map larg
   variables are dropped as soon as they are no longer needed, and computed again when needed. On: faster editing
   further down, more memory.</td></tr>
 <tr><td>Remember the plot setup</td><td>Restore variables and figure on the next start.</td></tr>
+<tr><td>Memory limit, Spill folder</td><td>Large arrays beyond the limit are kept in files in the spill folder
+  (a fast SSD) instead of in memory &ndash; see <a href="topic:speed">Speed and large datasets</a> &rarr; Memory
+  limit. Default: no limit.</td></tr>
+<tr><td>Draw figures in a separate process</td><td>On (default): matplotlib works in a process of its own, the window
+  never waits for it; needed for separate figures per group. See <a href="topic:speed">Speed</a>. Takes effect after a
+  restart.</td></tr>
 <tr><td>Progress bars in Python scripts</td><td>See <a href="topic:python">Using NPY Viewer from Python
   scripts</a>.</td></tr>
 </table>

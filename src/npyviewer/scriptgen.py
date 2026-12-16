@@ -55,6 +55,10 @@ def _options_code(var: Variable) -> str:
         out.append("remember=True")
     if var.params:
         out.append(f"params={var.params!r}")
+    if getattr(var, "label", ""):
+        out.append(f"label={var.label!r}")
+    if getattr(var, "layer", 0):
+        out.append(f"layer={var.layer}")
     return ", ".join(out)
 
 
@@ -79,7 +83,11 @@ def _rel(path: Path, folder: Path) -> str:
 
 def _loading_code(sources: list[dict], loaded: list[Path], included: list[Path], load_kw: dict) -> list[str]:
     """The lines that open the files (inside the main block, 4 spaces in)."""
-    kw = "".join(f", {k}={v!r}" for k, v in load_kw.items())
+    every = load_kw.get("every", 1)
+    kw = "".join(f", {k}={v!r}" for k, v in load_kw.items() if k != "every")
+    if every and every > 1:  # File -> Quick look in the viewer
+        kw += f", every={every}"
+    add_kw = f", every={every}" if every and every > 1 else ""
     keep = [str(p) for p in included]
     kept = set(keep)
     usable = [src for src in sources if src.get("folders") or src.get("paths")]
@@ -91,7 +99,8 @@ def _loading_code(sources: list[dict], loaded: list[Path], included: list[Path],
         # files chosen one by one - or only a few of a folder's files in the figure: list them
         why = ("files chosen one by one" if not usable else
                f"{len(keep)} of the folders' {len(produced)} files were in the figure")
-        return _files_list([str(Path(p).absolute()) for p in keep], kw, why)
+        plain = "".join(f", {k}={v!r}" for k, v in load_kw.items() if k != "every")  # (already the files)
+        return _files_list([str(Path(p).absolute()) for p in keep], plain, why)
     lines = []
     for k, src in enumerate(usable):
         if src.get("folders"):
@@ -100,17 +109,21 @@ def _loading_code(sources: list[dict], loaded: list[Path], included: list[Path],
             rec = ", recursive=True" if src.get("recursive") else ""
             n = len(src.get("files", []))
             note = f"  # {n} file{'s' * (n != 1)} when exported"
-            lines.append(f"s = nv.open({what}{rec}{kw}){note}" if k == 0 else f"s.add({what}{rec}){note}")
+            lines.append(f"s = nv.open({what}{rec}{kw}){note}" if k == 0 else f"s.add({what}{rec}{add_kw}){note}")
         else:
             paths = [str(Path(p).absolute()) for p in src.get("paths", [])]
             if len(paths) > 3:
                 lines += _files_list(paths, kw if k == 0 else None, "files chosen one by one")
+                if k and add_kw:
+                    lines[-1] = f"s.add(FILES{add_kw})"
             else:
                 what = _list(paths)
                 note = "  # chosen one by one"
-                lines.append(f"s = nv.open({what}{kw}){note}" if k == 0 else f"s.add({what}){note}")
+                lines.append(f"s = nv.open({what}{kw}){note}" if k == 0 else f"s.add({what}{add_kw}){note}")
     if extra:
-        lines.append(f"s.add({_list(str(Path(p).absolute()) for p in extra)})")
+        lines.append(f"s.add({_list(str(Path(p).absolute()) for p in extra)}, every=1)")
+    if every and every > 1:
+        lines.insert(0, f"# QUICK LOOK: only every {every}th file (as in the viewer) - remove every={every} for all files")
     if left_out:
         folders = [Path(f) for src in usable for f in src.get("folders", [])]
 

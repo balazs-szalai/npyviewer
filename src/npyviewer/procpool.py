@@ -50,7 +50,14 @@ class _Unpickler(pickle.Unpickler):
         self.cache = cache
 
     def persistent_load(self, pid):
-        return shm.attach(pid, self.cache)
+        # the same array (same place) referenced several times stays one object: code that
+        # tests identity (one value shared by all files of a group) works on this side too
+        objs = self.__dict__.setdefault("_objs", {})
+        key = (pid[0], pid[1], tuple(pid[2]), tuple(pid[3]), pid[4])
+        arr = objs.get(key)
+        if arr is None:
+            arr = objs[key] = shm.attach(pid, self.cache)
+        return arr
 
 
 def dumps(obj) -> bytes:
@@ -81,6 +88,7 @@ def _picklable_error(e: BaseException) -> Exception:
 
 
 def _worker_main(conn, control_name: str) -> None:  # runs in the helper process
+    watch_parent()
     from . import evaluation, expressions, loader, userscript  # noqa: F401 - imported now, not at the first task
 
     cache_control: dict = {}
@@ -233,6 +241,56 @@ def _loading(kind, task, held, cache):
 
 
 # ------------------------------------------------------------ the pool (main process)
+def stop_workers(processes, conns=(), wait: float = 1.0) -> None:
+    """Quit, wait (all together, not one after another), terminate, kill."""
+    for c in conns:
+        try:
+            c.send_bytes(dumps(("quit",)))
+        except Exception:  # noqa: BLE001 - busy or gone
+            pass
+    end = time.monotonic() + wait
+    for p in processes:
+        p.join(max(0.0, end - time.monotonic()))
+    alive = [p for p in processes if p.is_alive()]
+    for p in alive:
+        try:
+            p.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    for p in alive:
+        p.join(0.5)
+        if p.is_alive():
+            try:
+                p.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    for c in conns:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def watch_parent(interval: float = 0.5) -> None:
+    """In a helper process: end it when the program that started it is gone (closed,
+    crashed or killed) - even in the middle of a long task."""
+    import multiprocessing as mp
+    parent = mp.parent_process()
+    if parent is None:
+        return
+
+    def run():
+        while True:
+            time.sleep(interval)
+            try:
+                alive = parent.is_alive()
+            except Exception:  # noqa: BLE001
+                alive = False
+            if not alive:
+                os._exit(0)
+    threading.Thread(target=run, daemon=True, name="npyviewer-watch-parent").start()
+
+
 class _Worker:
     def __init__(self, process, conn):
         self.process, self.conn = process, conn
@@ -305,15 +363,16 @@ class Pool:
         if w.process.is_alive():
             w.process.terminate()
 
-    def close(self) -> None:
+    def close(self, wait: float = 1.0) -> None:
+        """Stop all helpers: ask them to quit, give them `wait` seconds together, then end
+        the rest (busy ones, or ones the OS is paging back in) at once."""
         with self._cond:
             self._closed = True
             workers = list(self._all)
             self._all.clear()
             self._idle.clear()
             self._cond.notify_all()
-        for w in workers:
-            self._stop(w)
+        stop_workers([w.process for w in workers], [w.conn for w in workers], wait)
 
     @property
     def ready(self) -> int:

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import layout
+from ..render import LEGEND_CHOICES
 from .theme import error_color
 
 COLUMNS = [  # (property, header, kind, tooltip)
@@ -26,6 +27,9 @@ COLUMNS = [  # (property, header, kind, tooltip)
      "Optional style in brackets and a legend label in quotes:  x = f0 [C3--] \"resonance\"\n"
      "Variables with one value for the subplot's files (gparam, fmean per group, ...) give\n"
      "that value - in a copy per group, the group's; a number per file: a line at each value."),
+    ("legend", "Legend", "choice", "auto: as the figure's Legend option (when it helps and is not too long)\n"
+     "on: always (also one entry); off: never; outside: right of the plot.\n"
+     "What a line is called: Plot setup -> Legend (e.g. mean, f1 = {f1:g})"),
     ("xmin", "X min", "num", "Empty: automatic"),
     ("xmax", "X max", "num", "Empty: automatic"),
     ("ymin", "Y min", "num", "Empty: automatic"),
@@ -108,8 +112,18 @@ class LayoutDialog(QDialog):
         lv.addLayout(buttons_row)
         repeat_info = QLabel(REPEAT_HELP)
         repeat_info.setWordWrap(True)
-        self.repeat_table = QTableWidget(0, 4)
-        self.repeat_table.setHorizontalHeaderLabels(["What", "Repeat per group of", "Copies", "Columns"])
+        self.repeat_table = QTableWidget(0, 6)
+        self.repeat_table.setHorizontalHeaderLabels(["What", "Repeat per group of", "Copies", "Columns",
+                                                     "Title of the whole block", "Separate figures"])
+        self.repeat_table.horizontalHeaderItem(5).setToolTip(
+            "The whole layout repeated per group: every copy as a figure of its own, drawn in parallel by\n"
+            "several figure processes (much faster with many copies), each with its own zoom and pan.\n"
+            "Not shared between the copies then: axis ranges and the colour bar.\n"
+            "(Needs Settings -> Draw figures in a separate process.)")
+        self.repeat_table.horizontalHeaderItem(4).setToolTip(
+            "A title over the whole block (each copy of it) or the whole layout - also with values:\n"
+            "{group} = the copy's group (e.g. f1 = 145000), {n} = its number of files, and any variable\n"
+            "with one value for the copy's files, e.g.  resonance at {f1/1e3:.1f} kHz  ({n} sweeps)")
         self.repeat_table.horizontalHeaderItem(1).setToolTip(
             "A variable with one value per file (e.g. a frequency). Empty: not repeated.")
         self.repeat_table.horizontalHeaderItem(3).setToolTip("For 'in a grid': columns (0 = automatic)")
@@ -163,15 +177,22 @@ class LayoutDialog(QDialog):
                 w = self.table.cellWidget(r, k)
                 if w is None:
                     continue
-                value = w.isChecked() if kind == "bool" else w.text().strip()
-                if value in ("", False):
+                value = w.isChecked() if kind == "bool" else w.currentText() if kind == "choice" else w.text().strip()
+                if value in ("", False) or (kind == "choice" and value == "auto"):
                     props.pop(key, None)
                 else:
                     props[key] = value
 
     def _collect_repeats(self) -> None:
         reps = self.spec.setdefault("repeat", {})
+        titles = self.spec.setdefault("titles", {})
         for r, name in enumerate(self._blocks):
+            t = self.repeat_table.cellWidget(r, 4)
+            if t is not None:
+                if t.text().strip():
+                    titles[name] = t.text().strip()
+                else:
+                    titles.pop(name, None)
             by = self.repeat_table.cellWidget(r, 1)
             if by is None:
                 continue
@@ -179,6 +200,9 @@ class LayoutDialog(QDialog):
             if text:
                 reps[name] = {"by": text, "arrange": ARRANGE_KEYS[self.repeat_table.cellWidget(r, 2).currentIndex()],
                               "ncols": self.repeat_table.cellWidget(r, 3).value()}
+                sep = self.repeat_table.cellWidget(r, 5)
+                if isinstance(sep, QCheckBox) and sep.isChecked():
+                    reps[name]["separate"] = True
             else:
                 reps.pop(name, None)
 
@@ -203,7 +227,16 @@ class LayoutDialog(QDialog):
             for w in (by, arrange):
                 w.currentIndexChanged.connect(lambda *_: self._timer.start())
             by.editTextChanged.connect(lambda *_: self._timer.start())
-            for c, w in enumerate((label, by, arrange, ncols)):
+            title = QLineEdit(str((self.spec.get("titles") or {}).get(name, "")))
+            title.setPlaceholderText("{group}" if name != layout.ALL else "a title over everything")
+            title.textChanged.connect(lambda *_: self._timer.start())
+            widgets = [label, by, arrange, ncols, title]
+            if name == layout.ALL:
+                sep = QCheckBox()
+                sep.setChecked(bool(rr.get("separate")))
+                sep.setToolTip(self.repeat_table.horizontalHeaderItem(5).toolTip())
+                widgets.append(sep)
+            for c, w in enumerate(widgets):
                 self.repeat_table.setCellWidget(r, c, w)
         self.repeat_table.resizeColumnsToContents()
 
@@ -224,10 +257,18 @@ class LayoutDialog(QDialog):
                     self._fill_repeats(blocks)
                 reps = layout.repeats(self.spec)
                 counts = {b: (2, r["arrange"], r["ncols"]) for b, r in reps.items()}  # preview: two copies
-                inst = layout.instances(self.preview_fig, self.spec, counts)
+                titles = {b: t for b, t in (self.spec.get("titles") or {}).items() if str(t or "").strip()}
+                titled = {b for b in titles if b != layout.ALL or b in reps}
+                inst = layout.instances(self.preview_fig, self.spec, counts, titled=titled)
+                for key in [k for k in inst if isinstance(k, tuple)]:
+                    for sub, _ins in inst.pop(key):
+                        sub.set_facecolor("#f6f6f6")
+                        sub.suptitle(titles.get(key[1], ""), fontsize=7, color="0.3")
+                if layout.ALL in titles and layout.ALL not in titled:
+                    self.preview_fig.suptitle(titles[layout.ALL], fontsize=7, color="0.3")
                 for name in names:
                     for slot, ins, _top in inst.get(name, []):
-                        ax = self.preview_fig.add_subplot(slot)
+                        ax = layout.figure_of(slot, self.preview_fig).add_subplot(slot)
                         ax._npyviewer_name = name
                         ax.set_xticks([])
                         ax.set_yticks([])
@@ -269,6 +310,10 @@ class LayoutDialog(QDialog):
                 if kind == "bool":
                     w = QCheckBox()
                     w.setChecked(bool(props.get(key)))
+                elif kind == "choice":
+                    w = QComboBox()
+                    w.addItems(list(LEGEND_CHOICES))
+                    w.setCurrentText(str(props.get(key, "auto") or "auto"))
                 else:
                     w = QLineEdit(str(props.get(key, "")))
                     if kind == "num":
@@ -301,6 +346,7 @@ class LayoutDialog(QDialog):
             self.spec["subplots"] = {k: v for k, v in self.spec.get("subplots", {}).items() if k in keep and v}
             blocks = set(layout.blocks(self.spec)) | {layout.ALL}
             self.spec["repeat"] = {k: v for k, v in (self.spec.get("repeat") or {}).items() if k in blocks}
+            self.spec["titles"] = {k: v for k, v in (self.spec.get("titles") or {}).items() if k in blocks and v}
         return copy.deepcopy(self.spec)
 
     def _apply(self) -> bool:

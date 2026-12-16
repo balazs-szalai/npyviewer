@@ -32,7 +32,7 @@ import re
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROPERTIES = ("title", "xlabel", "ylabel", "xmin", "xmax", "ymin", "ymax", "logx", "logy", "equal",
               "sharex", "sharey", "ylabel_right", "ymin_right", "ymax_right", "logy_right",
-              "xticks", "yticks", "xrot", "lines")
+              "xticks", "yticks", "xrot", "lines", "legend")
 
 
 class LayoutError(ValueError):
@@ -181,6 +181,8 @@ def repeats(spec) -> dict[str, dict]:
             except (TypeError, ValueError):
                 ncols = 0
             out[name] = {"by": str(r["by"]).strip(), "arrange": arrange, "ncols": ncols}
+            if name == ALL and r.get("separate"):
+                out[name]["separate"] = True  # (the window: one figure per group, drawn in parallel)
     return out
 
 
@@ -195,13 +197,33 @@ def arrangement(n: int, arrange: str, ncols: int = 0) -> tuple[int, int]:
     return -(-n // nc), nc
 
 
-def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
+def figure_of(slot, default=None):
+    """The (sub)figure a SubplotSpec's grid belongs to (blocks with a title are subfigures)."""
+    try:
+        return slot.get_gridspec().figure or default
+    except AttributeError:
+        return default
+
+
+def instances(fig, spec, counts: dict, colorbar: bool = False, titled=()) -> dict:
     """Like slots(), with repeated blocks: {subplot name: [(SubplotSpec, (block, k) or None,
     is in the top row of its block copy)]}. counts: {block: (copies, arrange, ncols)}.
-    colorbar: also a narrow column at the right, as out[None]."""
+    colorbar: also a narrow column at the right, as out[None].
+    titled: blocks (ALL for the whole layout) with a title of their own: every copy of them
+    becomes a subfigure (its title gets room in the layout); out[("title", block)] =
+    [(subfigure, (block, k) or None)]."""
     rows, defs = parse(spec.get("grid", ""))
     names(spec)
     out: dict = {}
+    titled = set(titled or ())
+
+    def grid_in(slot, block, inst, nr, nc, **ratios):
+        """The grid for one copy of a block: in a subfigure if the block has a title."""
+        if block in titled:
+            sub = figure_of(slot, fig).add_subfigure(slot)
+            out.setdefault(("title", block), []).append((sub, inst))
+            return sub.add_gridspec(nr, nc, **ratios)
+        return slot.subgridspec(nr, nc, **ratios)
 
     def place(grid, gridspec, inst, top):
         for name, (r0, r1, c0, c1) in _boxes(grid).items():
@@ -218,13 +240,14 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
                 single = len(inner) == 1 and len(inner[0]) == 1 and inner[0][0] not in defs and inner[0][0] != "."
                 for k in range(n):
                     cell = outer[k // nc, k % nc]
-                    if single:
+                    if single and name not in titled:
                         out.setdefault(inner[0][0], []).append((cell, (name, k), True))
                         continue
-                    place(inner, cell.subgridspec(len(inner), len(inner[0])), (name, k), True)
+                    place(inner, grid_in(cell, name, (name, k), len(inner), len(inner[0])), (name, k), True)
             elif name in defs:
                 inner = defs[name]
-                place(inner, slot.subgridspec(len(inner), len(inner[0])), inst, at_top)
+                place(inner, grid_in(slot, name, inst, len(inner), len(inner[0])), inst,
+                      at_top and name not in titled)
             else:
                 out.setdefault(name, []).append((slot, inst, at_top))
 
@@ -243,10 +266,10 @@ def instances(fig, spec, counts: dict, colorbar: bool = False) -> dict:
         single = len(rows) == 1 and len(rows[0]) == 1 and rows[0][0] not in defs and rows[0][0] != "."
         for k in range(n):
             cell = copies[k // nc, k % nc]
-            if single:  # one subplot per copy: the copy's cell itself (fewer nested grids: faster layout)
+            if single and ALL not in titled:  # one subplot per copy: the cell itself (fewer nested grids)
                 out.setdefault(rows[0][0], []).append((cell, (ALL, k), True))
                 continue
-            top = cell.subgridspec(len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
+            top = grid_in(cell, ALL, (ALL, k), len(rows), len(rows[0]), height_ratios=heights, width_ratios=widths)
             place(rows, top, (ALL, k), True)
         return out
     if area is not None:

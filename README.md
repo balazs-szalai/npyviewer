@@ -48,10 +48,10 @@ Press **F1** in the viewer for the built-in user guide.
   e.g. `y - fmean(y)`. Results that are the same for all files stay shared when
   chained (`r - 5`) and are drawn once; groups are drawn once per group.
 - **Drawing**: long lines are drawn as their per-pixel outline (re-made on
-  zoom), many files' lines as one object, thousands of lines by helper
-  processes on all cores (`rasterize.py`); the figure is built in the
+  zoom), many files' lines as one object, thousands of lines by drawing helper
+  processes (`rasterize.py`); the figure is built in the
   background with Cancel. Heatmaps on one x grid are drawn as images; big
-  heatmaps (or dozens of them) by the helper processes in strips over all cores.
+  heatmaps (or dozens of them) by the drawing helpers in strips.
   The subplot layout is kept after the first draw (zoom / pan redraws skip it),
   view zoom shows the old picture stretched until the new one is drawn, and
   saving redraws the heatmap images at the file's resolution.
@@ -94,7 +94,8 @@ Press **F1** in the viewer for the built-in user guide.
   *Size: Auto* grows the figure until the texts fit. *View* - / + (Ctrl+wheel)
   zooms the view of the figure, with scroll bars; matplotlib's own zoom / pan
   stay as they are. Slow redraws (zoom, pan) happen in a background thread.
-- **Helper processes** (Settings -> Per-file Python work, default cores - 1):
+- **Helper processes** (Settings -> Computing on N cores, default cores - 1;
+  the same number of threads and helper processes):
   per-file Python work (fits, loops, plain user functions, once-per-group
   expressions) and loading of many files run in separate processes
   (`procpool.py`, `procload.py`). Data is shared, not copied: stacks and
@@ -151,6 +152,9 @@ src/npyviewer/
   drawing.py          fast drawing: line outlines, collections, LinesLayer
   rasterize.py        drawing very many lines and big heatmaps in helper processes
   overlays.py         lines over subplots (Layout... -> Lines, styles Vertical / Horizontal lines)
+  figserver.py        the figure process (drawing away from the window; events forwarded)
+  widgets/remote_canvas.py  the window's side: canvas, toolbar, events to the figure process
+  figurework.py       building / drawing a figure (shared by the window and the figure process)
   api.py              using it from Python scripts (npyviewer.open, Session, load_files, ...)
   scriptgen.py        File -> Export as NPY Viewer script (the window's state as an api script)
   layout.py           free subplot layouts (text grid)
@@ -214,7 +218,11 @@ Roles:
   without one uses the first X. With a free layout several variables can be X,
   each for one subplot, a set of subplots (*Several subplots…*) or all others.
 - **Y**: drawn in subplot (**Row**, **Col**). Subplots in the same column
-  share x. **Style** is *Lines / heatmap* (or an aggregate). **Share all x** / **Share all y**
+  share x. **Style**: *Lines / heatmap* (automatic: a heatmap for one 2-D
+  array), *Lines* (always; a 2-D array = a line per row), *Heatmap* (always; the
+  files' 1-D arrays stacked as rows), with projections, or vertical / horizontal
+  lines. **Layer**: drawing order in the subplot (higher on top, e.g. lines
+  over a heatmap or the other way round). **Share all x** / **Share all y**
   in the Figure tab give every subplot the same x and/or y range, so zooming
   one zooms all.
 - **File value**: a single number per file, e.g. `meta / B_T`. Lines are
@@ -228,8 +236,8 @@ line per value); drawn once. Different x per file: `grid="union"` / `"overlap"`.
 
 **Where a file is:** every expression can use `file_path`, `folder` (its
 folder's name, e.g. one folder per run), `file_name` and `path_parts` - e.g.
-`fmean(y, by=folder)`, `folder == "run_3"`, or Files -> Split by a variable
-`run = folder`.
+`fmean(y, by=folder)`, `folder == "run_3"`, or a layout repeated per group
+of `run = folder`.
 
 Heatmap: drawn for one 2-D array, e.g. `fstack(y)` (all files stacked, one row
 per file) or any other 2-D result. x comes from the subplot's X (one value per
@@ -284,6 +292,24 @@ intermediate results are dropped as soon as nothing needs them - only what is
 drawn stays in memory. *Keep intermediate results in memory* trades memory for
 faster editing. Scripts compute only what is asked for and keep results only
 while you hold them.
+
+**Memory limit** (Settings): beyond it, large arrays (loaded data, results)
+are files in a spill folder on an SSD, memory-mapped - datasets larger than
+the RAM work, without Windows swapping. **File -> Quick look** opens every
+n-th file only, for a first look before processing everything. Helper
+processes end with the viewer (also when it crashes).
+
+**Figure process:** matplotlib builds and draws the figure in a process of
+its own (Settings; default on) - the window never waits, matplotlib's zoom /
+pan / keys are forwarded. A layout repeated per group can be drawn as
+**separate figures**, in parallel processes (Layout -> Separate figures).
+Processes with matplotlib (a few hundred MB each) start only when needed and
+end when idle; Settings -> *Figure processes* (default 4) caps them: separate
+figures drawn at once and drawing helpers.
+**Legends:** Plot setup -> *Legend* (text with {values}, e.g.
+`mean, f1 = {f1:g}`; `-` hides), Layout -> *Legend* per subplot (auto / on /
+off / outside); Layout -> *Title of the whole block* (with {group}, {n} and
+values).
 
 ## Using it from Python
 

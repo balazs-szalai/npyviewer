@@ -190,3 +190,34 @@ def draw_overlays(ax, text, lookup):
             errors.append(f"Lines: {entry}: {type(e).__name__}: {e}" if not isinstance(e, (ValueError, NameError))
                           else f"Lines: {entry}: {e}")
     return errors
+
+
+def legend_text(template, lookup, extra=None):
+    """A legend label from a template like "mean of psd, f1 = {f1:g} Hz": every {expression}
+    (with an optional :format) is evaluated like the Lines values - variables with one value
+    for the line's files, numpy names, and `extra` names (name, file, group, n). A part that
+    fails shows as {?expression}."""
+    import string
+    extra = extra or {}
+
+    def look(name):
+        if name in extra:
+            return extra[name]
+        return lookup(name)
+    out = []
+    for literal, field, spec, conv in string.Formatter().parse(str(template)):
+        out.append(literal)
+        if field is None:
+            continue
+        try:
+            value = overlay_eval(field, look) if field.strip() else ""
+            if isinstance(value, np.ndarray) and value.size == 1:
+                value = value.item()
+            if conv == "r":
+                value = repr(value)
+            elif conv == "s":
+                value = str(value)
+            out.append(format(value, spec or ""))
+        except Exception:  # noqa: BLE001 - shown in place, the rest still works
+            out.append("{?" + field + "}")
+    return "".join(out)

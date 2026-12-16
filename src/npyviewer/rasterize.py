@@ -14,33 +14,78 @@ one image in it and drawn again after zooming, panning or resizing.
 
 import os
 import threading
+import time
 
 import numpy as np
 
 _POOL = None
+_POOL_SIZE = 0
 _POOL_LOCK = threading.Lock()
+_LAST_USE = 0.0
+WORKERS = 0       # helper processes (Settings -> Figure processes; 0: 4)
+IDLE_SECONDS = 120  # unused that long: the helpers end (each holds matplotlib: a few hundred MB)
 
 
 def workers() -> int:
-    return max(1, min(os.cpu_count() or 1, 32))
+    return max(1, min(WORKERS or 4, os.cpu_count() or 1, 64))
+
+
+def set_workers(n: int) -> None:
+    """A new number of helper processes (used from the next figure that needs them)."""
+    global WORKERS
+    WORKERS = int(n or 0)
+
+
+def _busy(pool) -> bool:
+    return bool(getattr(pool, "_pending_work_items", None))
 
 
 def _pool():
-    global _POOL
+    """The helper processes - started only now, at the first figure that needs them."""
+    global _POOL, _POOL_SIZE, _LAST_USE
     with _POOL_LOCK:
+        _LAST_USE = time.monotonic()
+        if _POOL is not None and _POOL_SIZE != workers() and not _busy(_POOL):
+            _stop_locked()  # (the setting changed)
         if _POOL is None:
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
-            _POOL = ProcessPoolExecutor(max_workers=workers(), mp_context=multiprocessing.get_context("spawn"))
+            from .procpool import watch_parent
+            _POOL_SIZE = workers()
+            _POOL = ProcessPoolExecutor(max_workers=_POOL_SIZE, mp_context=multiprocessing.get_context("spawn"),
+                                        initializer=watch_parent)
+            threading.Thread(target=_watch_idle, args=(_POOL,), daemon=True, name="rasterize-idle").start()
         return _POOL
 
 
-def shutdown() -> None:
+def _watch_idle(pool) -> None:
+    """End the helpers after a while without work (they start again when needed)."""
+    global _LAST_USE
+    while True:
+        time.sleep(5)
+        with _POOL_LOCK:
+            if _POOL is not pool:
+                return
+            if _busy(pool):
+                _LAST_USE = time.monotonic()
+            elif time.monotonic() - _LAST_USE > IDLE_SECONDS:
+                _stop_locked()
+                return
+
+
+def _stop_locked() -> None:
     global _POOL
+    procs = list((getattr(_POOL, "_processes", None) or {}).values())
+    _POOL.shutdown(wait=False, cancel_futures=True)
+    _POOL = None
+    from .procpool import stop_workers
+    stop_workers(procs, wait=0.3)  # (a busy one would keep the program alive at exit)
+
+
+def shutdown() -> None:
     with _POOL_LOCK:
         if _POOL is not None:
-            _POOL.shutdown(wait=False, cancel_futures=True)
-            _POOL = None
+            _stop_locked()
 
 
 # --------------------------------------------------------------- the worker

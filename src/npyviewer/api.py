@@ -40,11 +40,13 @@ import numpy as np
 from .datasets import Dataset, consolidate, natural_key, numpy_files_in
 from .plotspec import Variable
 
-__all__ = ["Session", "open", "set_progress", "find_files", "load_files", "compute", "make_variables", "parse_path",
+__all__ = ["Session", "open", "set_progress", "set_memory_limit", "find_files", "load_files", "compute", "make_variables", "parse_path",
            "start_helpers", "stop_helpers", "use_user_functions", "saved_figures", "saved_figure",
            "draw_figure", "LoadError", "VariableError"]
 
-STYLES = {"lines": "lines", "heatmap": "lines", "heatmap_proj": "heatmap_proj", "projections": "heatmap_proj",
+# "lines" / "auto": lines, a heatmap for one 2-D array; "line": always lines; "heatmap": always a heatmap
+STYLES = {"lines": "lines", "auto": "lines", "line": "line", "lines only": "line", "heatmap": "heatmap",
+          "heatmap_proj": "heatmap_proj", "projections": "heatmap_proj",
           "heatmap + projections": "heatmap_proj", "vlines": "vlines", "hlines": "hlines",
           "vertical lines": "vlines", "horizontal lines": "hlines"}
 ROLES = {"x": "x", "y": "y", "f": "f", "file value": "f", "none": "none", None: "none"}
@@ -194,6 +196,18 @@ def start_helpers(n: int | None = None, wait: float = 60.0, progress: bool | Non
     return pool
 
 
+def set_memory_limit(gb: float | None, folder: str | None = None) -> None:
+    """Large arrays beyond `gb` (loaded data, results) are kept in files in `folder` (a fast
+    SSD; default: the system's temporary folder) instead of in memory - datasets larger than
+    the RAM still work. 0: no limit. None: the viewer's setting (Settings -> Memory limit)."""
+    from . import shm
+    if gb is None:
+        st = _settings()
+        gb = st.memory_limit_gb if st is not None else 0.0
+        folder = folder or (st.spill_folder if st is not None else "") or None
+    shm.configure_spill(float(gb) * 1e9, folder)
+
+
 def stop_helpers() -> None:
     from . import procpool
     procpool.shutdown()
@@ -219,9 +233,10 @@ def use_user_functions(path=None) -> dict:
 
 
 # ------------------------------------------------------------------ files
-def find_files(where, recursive: bool = False, progress: bool | None = None) -> list[Path]:
+def find_files(where, recursive: bool = False, progress: bool | None = None, every: int = 1) -> list[Path]:
     """.npy / .npz files: a folder, a glob pattern ('D:/data/run*/*.npy', '**' with recursive),
-    a file, or a list of these. Naturally sorted (f2 before f10)."""
+    a file, or a list of these. Naturally sorted (f2 before f10). every=n: only every n-th
+    file (a quick look, like File -> Quick look in the viewer)."""
     from .datasets import scan_folders
     items = [where] if isinstance(where, (str, os.PathLike)) else list(where)
     out: list[Path] = []
@@ -249,7 +264,9 @@ def find_files(where, recursive: bool = False, progress: bool | None = None) -> 
             else:
                 raise FileNotFoundError(text)
     out = list(dict.fromkeys(out))
-    bar.finish(len(out), f"{len(out)} files")
+    if every and every > 1:
+        out = out[::int(every)]
+    bar.finish(len(out), f"{len(out)} files" + (f" (1 in {int(every)})" if every and every > 1 else ""))
     return out
 
 
@@ -325,7 +342,8 @@ def _variable(name: str, definition, **opts) -> Variable:
 
 
 def _set_options(var: Variable, role=None, subplot=None, axis=None, style=None, heat_y=None, split=None,
-                 only=None, row=None, col=None, compute=None, remember=None, params=None) -> Variable:
+                 only=None, row=None, col=None, compute=None, remember=None, params=None, label=None,
+                 layer=None) -> Variable:
     if role is not None:
         if role not in ROLES:
             raise ValueError(f"role: one of 'x', 'y', 'file value', 'none' (not {role!r})")
@@ -340,7 +358,8 @@ def _set_options(var: Variable, role=None, subplot=None, axis=None, style=None, 
             raise ValueError(f"style: one of {sorted(set(STYLES))} (not {style!r})")
         var.display = STYLES[key]
     for attr, value in (("heat_y", heat_y), ("split", split), ("only", only), ("row", row), ("col", col),
-                        ("compute", compute), ("remember", remember), ("params", params)):
+                        ("compute", compute), ("remember", remember), ("params", params), ("label", label),
+                        ("layer", None if layer is None else int(layer))):
         if value is not None:
             setattr(var, attr, value)
     return var
@@ -461,7 +480,8 @@ class Session:
     def __init__(self, files=None, *, recursive: bool = False, allow_pickle: bool | None = None,
                  mmap: bool | None = None, encoding: str | None = None, threads: int | None = None,
                  processes: int | None = None, user_functions: bool = True, errors: str = "raise",
-                 progress: bool | None = None, keep_intermediates: bool | None = None):
+                 progress: bool | None = None, keep_intermediates: bool | None = None, every: int = 1,
+                 memory_limit: float | None = None, spill_folder: str | None = None):
         from .evaluation import Evaluator
         if _in_helper():
             raise RuntimeError("npyviewer.open() ran inside a helper process: put the script's work under "
@@ -470,10 +490,12 @@ class Session:
         self._load_kw = dict(allow_pickle=allow_pickle, mmap=mmap, encoding=encoding, threads=None,
                              errors=errors, progress=progress)
         self.progress = progress  # None: the setting (set_progress / the viewer's Settings)
+        self.every = max(1, int(every or 1))  # quick look: every n-th file of what is opened
+        set_memory_limit(memory_limit, spill_folder)  # (None: the viewer's setting)
         # False (default: the viewer's setting): results held only while you hold them (less memory)
         self.keep_intermediates = bool(st.keep_intermediates if keep_intermediates is None and st is not None
                                        else keep_intermediates)
-        self.evaluator = Evaluator(threads if threads is not None else (st.compute_threads if st is not None else 0))
+        self.evaluator = Evaluator(threads if threads is not None else (st.threads() if st is not None else 0))
         if processes != 0:
             start_helpers(processes, progress=progress)
         if user_functions:
@@ -488,12 +510,14 @@ class Session:
             self.add(files, recursive=recursive)
 
     # ---- files
-    def add(self, files, recursive: bool = False) -> "Session":
-        """Load more files (folders, globs, paths, or Dataset objects)."""
+    def add(self, files, recursive: bool = False, every: int | None = None) -> "Session":
+        """Load more files (folders, globs, paths, or Dataset objects); every=n: only every
+        n-th (default: the session's)."""
         items = list(files) if isinstance(files, (list, tuple)) else [files]
         ready = [f for f in items if isinstance(f, Dataset)]
         paths = find_files([f for f in items if not isinstance(f, Dataset)], recursive=recursive,
-                           progress=self.progress) if len(ready) < len(items) else []
+                           progress=self.progress, every=self.every if every is None else every) if (
+            len(ready) < len(items)) else []
         loaded = load_files(paths, **self._load_kw) if paths else []
         self.files = self.files + ready + loaded
         if self.files:
@@ -545,10 +569,13 @@ class Session:
             s.define(r="file: resonance / r", T="file: T")      (several at once)
         definition: an expression, 'file: a / b / [0]' (an item of the files), or a path tuple.
         Options (as in the plot setup): role ('x', 'y', 'file value'), subplot (layout name;
-        for an X also a list), axis ('left' / 'right'), style ('lines', 'heatmap_proj',
-        'vlines', 'hlines'), heat_y, split, only, row, col, compute, remember."""
+        for an X also a list), axis ('left' / 'right'), style ('lines' = automatic: a heatmap for
+        one 2-D array; 'line' = always lines; 'heatmap' = always a heatmap; 'heatmap_proj',
+        'vlines', 'hlines'), heat_y, row, col, compute, remember, label (legend text,
+        e.g. "mean, f1 = {f1:g}"; "-": not in the legend), layer (drawing order in the subplot:
+        higher on top)."""
         option_names = {"role", "subplot", "axis", "style", "heat_y", "split", "only", "row", "col",
-                        "compute", "remember", "params"}
+                        "compute", "remember", "params", "label", "layer"}
         opts = {k: kw.pop(k) for k in list(kw) if k in option_names}
         new = []
         if name is not None:
@@ -792,6 +819,8 @@ def open(files=None, **kw) -> Session:  # noqa: A001 - npyviewer.open(...) reads
 def _cleanup() -> None:
     try:
         stop_helpers()
+        from . import shm
+        shm.cleanup()  # (the spill folder: what the system lets go of now; the rest at the next start)
     except Exception:  # noqa: BLE001
         pass
 

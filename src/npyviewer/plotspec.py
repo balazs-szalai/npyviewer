@@ -13,9 +13,12 @@ ROLES = ("none", "x", "y", "f")
 # "lines": one line per file - or, for one 2-D array (fstack(y), ...), a heatmap;
 # "heatmap_proj": the heatmap with its projections. (Averages over files are expressions:
 # fmean(y) & co.; old setups with the former "... of files" styles are converted.)
+# "line": always lines (a 2-D array: one line per row); "heatmap": always a heatmap (a 2-D
+# array, or the 1-D arrays of the files / groups stacked as its rows).
 HEATMAPS = ("heatmap_proj",)
+FORCED_HEATMAPS = ("heatmap", "heatmap_proj")
 MARKS = ("vlines", "hlines")  # a vertical / horizontal line at each value (positions, e.g. f0 per file)
-DISPLAYS = ("lines", *HEATMAPS, *MARKS)
+DISPLAYS = ("lines", "line", "heatmap", *HEATMAPS, *MARKS)
 OLD_AGGREGATES = {  # old style -> [(name suffix, expression with {a} = the arguments)]
     "mean": [("mean", "fmean({a})")], "median": [("median", "fmedian({a})")], "sum": [("sum", "fsum({a})")],
     "mean_std": [("mean", "fmean({a})"), ("minus_std", "fmean({a}) - fstd({a})"), ("plus_std", "fmean({a}) + fstd({a})")],
@@ -40,6 +43,8 @@ class Variable:
     split: str = ""             # role "y": one panel per group of files with the same value of this variable
     only: str = ""              # role "y": drawn only for files where this variable is true
     params: dict = field(default_factory=dict)  # gparam("name", ...) values: {name: {group label: text}}
+    label: str = ""             # role "y": legend text, e.g. "mean, f1 = {f1:g}" ("": automatic, "-": not in the legend)
+    layer: int = 0              # role "y": drawing order in its subplot (higher: on top; all 0: automatic)
 
     @property
     def is_expr(self) -> bool:
@@ -142,6 +147,8 @@ def from_json(text: str) -> list[Variable]:
                 only=str(d.get("only", "") or ""),
                 params={str(k): {str(a): str(b) for a, b in v.items()}
                         for k, v in (d.get("params") or {}).items() if isinstance(v, dict)},
+                label=str(d.get("label", "") or ""),
+                layer=int(d.get("layer", 0) or 0),
             ))
         except (KeyError, TypeError, ValueError):
             continue
@@ -173,7 +180,7 @@ def convert_old_aggregates(variables: list[Variable]) -> list[Variable]:
             names.add(name)
             args = v.name + (f", {xvar.name}" if xvar is not None else "") + (f", by={by}" if by else "")
             out.append(dataclasses_replace(v, name=name, path=None, expr=template.format(a=args), display="lines",
-                                           heat_y="", split="", only="", params={}))
+                                           heat_y="", split="", only="", params={}, label=""))
     return out
 
 
@@ -189,6 +196,7 @@ def used_names(variables: list[Variable], layout_spec: dict | None = None) -> se
             out.add(v.name)
         if v.role == "y":
             out |= {n for n in (v.heat_y, v.split, v.only) if n}
+            out |= set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", v.label or "")) & names  # legend text
     spec = layout_spec or {}
     try:
         from . import layout
@@ -197,6 +205,8 @@ def used_names(variables: list[Variable], layout_spec: dict | None = None) -> se
             for p in (spec.get("subplots") or {}).values():
                 text = str((p or {}).get("lines", "") or "")
                 out |= set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", text)) & names
+            for text in (spec.get("titles") or {}).values():  # block titles with {values}
+                out |= set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", str(text or ""))) & names
     except Exception:  # noqa: BLE001 - then the layout's names are simply not counted
         pass
     return out & names

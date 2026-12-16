@@ -28,54 +28,11 @@ from ..render import (
 )
 
 
-# ---------------------------------------------------------------- the layout, once
-def freeze_layout(fig) -> None:
-    """Keep the subplots where matplotlib's constrained layout put them; later redraws
-    (zoom, pan, new images) then skip the layout - with many subplots it is often the
-    slowest part of drawing. unfreeze_layout() before the figure's size changes."""
-    from matplotlib.layout_engine import ConstrainedLayoutEngine
-    engine = fig.get_layout_engine()
-    if isinstance(engine, ConstrainedLayoutEngine):
-        params = engine.get()
-        fig._npyviewer_layout = {k: params[k] for k in ("w_pad", "h_pad", "wspace", "hspace") if k in params}
-        fig._npyviewer_layout_inches = tuple(round(float(v), 4) for v in fig.get_size_inches())
-        fig._npyviewer_layout_view = _view(fig)
-        fig.set_layout_engine("none")
-
-
-def unfreeze_layout(fig) -> None:
-    params = getattr(fig, "_npyviewer_layout", None)
-    if params is not None:
-        fig._npyviewer_layout = None
-        fig.set_layout_engine("constrained", **params)
-
-
-def layout_is_stale(fig) -> bool:
-    """The figure's size (in inches) changed since the layout was kept."""
-    if getattr(fig, "_npyviewer_layout", None) is None:
-        return False
-    return tuple(round(float(v), 4) for v in fig.get_size_inches()) != fig._npyviewer_layout_inches
-
-
-def view_changed_since_layout(fig) -> bool:
-    return getattr(fig, "_npyviewer_layout", None) is not None and _view(fig) != fig._npyviewer_layout_view
-
-
-def _view(fig):
-    return tuple((tuple(round(v, 12) for v in ax.get_xlim()), tuple(round(v, 12) for v in ax.get_ylim()))
-                 for ax in fig.axes)
-
-
-def _hide_data(fig) -> list:
-    """Make the data artists invisible (for drawing only to measure the texts); returns them."""
-    from .. import textfit as _tf
-    hidden = []
-    for ax in _tf.all_axes(fig):
-        for a in (*ax.images, *ax.collections, *ax.lines):
-            if a.get_visible():
-                a.set_visible(False)
-                hidden.append(a)
-    return hidden
+# the layout, once (shared with the figure process)
+from ..figurework import (  # noqa: E402
+    build, freeze_layout, hide_data as _hide_data, layout_is_stale, save_with_layers, unfreeze_layout,
+    view_changed_since_layout, view_of as _view,
+)
 
 
 class _Canvas(FigureCanvasQTAgg):
@@ -148,36 +105,8 @@ class _Canvas(FigureCanvasQTAgg):
     def print_figure(self, *args, **kwargs):
         """Saving (the toolbar's save button): images of heatmaps / very many lines drawn
         again by the helper processes at the saved file's resolution, not the screen's."""
-        layers = layers_of(self.figure)
-        if not layers:
-            return super().print_figure(*args, **kwargs)
-        import matplotlib as mpl
-        dpi = kwargs.get("dpi") or mpl.rcParams["savefig.dpi"]
-        if not isinstance(dpi, (int, float)):
-            dpi = getattr(self.figure, "_original_dpi", self.figure.dpi)
-        k = max(float(dpi) / self.figure.dpi, 0.1)
-        kept = []
-        try:
-            for layer in layers:
-                kept.append((layer, layer.image.get_array(), layer.image.get_extent(), layer.target))
-                w, h, ldpi, xlim, ylim = layer.wanted()
-                layer.start((max(1, int(round(w * k))), max(1, int(round(h * k))), ldpi * k, xlim, ylim))
-            end = time.perf_counter() + 300
-            while time.perf_counter() < end and any(
-                    layer.request is not None and not layer.request.done() for layer in layers):
-                time.sleep(0.02)
-            for layer in layers:
-                layer.poll()
-            return super().print_figure(*args, **kwargs)
-        finally:
-            for layer, data, extent, target in kept:
-                if getattr(layer, "image", None) is None or layer.image.axes is None:
-                    continue  # (drawn directly instead)
-                layer.cancel()
-                if data is not None:
-                    layer.image.set_data(data)
-                    layer.image._extent = tuple(extent)
-                layer.target = target
+        return save_with_layers(self.figure, lambda: super(_Canvas, self).print_figure(*args, **kwargs),
+                                kwargs.get("dpi"))
 
     SLOW_DRAW = 0.12  # seconds: slower redraws (zoom, pan, new line images) go to a background thread
 
@@ -240,6 +169,60 @@ class _Canvas(FigureCanvasQTAgg):
             super().draw_idle()
 
 
+def _remote_enabled() -> bool:
+    """Settings -> Draw figures in a separate process (default: on)."""
+    try:
+        from ..settings import Settings
+        return bool(Settings.load().remote_figures)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+IDLE_PROCESS_MS = 120_000  # a single figure that long: the processes of separate figures end
+
+
+def _procs() -> int:
+    from .remote_canvas import max_processes
+    return max_processes()
+
+
+def _shared_results(results, variables, min_bytes: int = 1 << 20):
+    """The results with large per-file arrays that are not yet in shared memory stacked into
+    shared memory (row k = file k): they then reach the figure process as references instead
+    of being copied. Values shared by several files (groups, fmean) stay as they are."""
+    import numpy as np
+
+    from .. import shm
+    if len(results) < 2 or not shm.ENABLED:
+        return results
+    names = {v.name for v in variables}
+    swap = {}
+    for name in names:
+        vals = [d.get(name) for _, d in results]
+        first = vals[0]
+        if type(first) is not np.ndarray or first.dtype.kind not in "biufc" or first.nbytes * len(vals) < min_bytes:
+            continue
+        if shm.block_of(first) is not None:
+            continue
+        if not all(type(v) is np.ndarray and v.shape == first.shape and v.dtype == first.dtype for v in vals):
+            continue
+        if len({id(v) for v in vals}) < len(vals):
+            continue  # (values shared by files: their identity matters)
+        stack = shm.empty((len(vals),) + first.shape, first.dtype)
+        for k, v in enumerate(vals):
+            stack[k] = v
+        swap[name] = stack
+    if not swap:
+        return results
+    out = []
+    for k, (label, d) in enumerate(results):
+        d = dict(d)
+        for name, stack in swap.items():
+            d[name] = stack[k]
+        out.append((label, d))
+    return out
+
+
 def fit_geometry(avail_w: int, avail_h: int, inches, zoom: float, window_mode: bool, margin: int = 12):
     """(pixels per inch, canvas width, canvas height) for a figure of `inches` shown in a
     viewport of avail_w x avail_h (logical pixels) at `zoom` (1 = fit)."""
@@ -293,8 +276,9 @@ class _PageHolder(QWidget):
         vp = self.scroll.viewport()
         aw, ah = max(vp.width(), 50), max(vp.height(), 50)
         window_mode = self.page_cm is None and self.auto_inches is None
+        natural = self.page_cm is None and self.auto_inches is not None  # Size "Auto": its own size, scrolling
         inches = self.inches()
-        scale, cw, ch = fit_geometry(aw, ah, inches, self.zoom, window_mode)
+        scale, cw, ch = fit_geometry(aw, ah, inches, self.zoom, window_mode or natural)
         margin = 0 if window_mode and self.zoom == 1.0 else 12
         self.resize(max(aw, cw + 2 * margin), max(ah, ch + 2 * margin))
         fig._original_dpi = scale
@@ -342,14 +326,29 @@ class FigureView(QWidget):
         self.variables_provider = None  # the plot setup's (live) variables, for "From Row/Col"
 
         self.figure = Figure(layout="constrained")
-        self.canvas = _Canvas(self.figure)
-        self.canvas.setFocusPolicy(Qt.ClickFocus)  # matplotlib keys (p, o, h, ...) after a click
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self.remote = _remote_enabled()  # drawn in a figure process (figserver.py) - or here
+        self._remote_pending: dict = {}  # fid -> generation still to come
+        self._remote_overlaps: dict = {}  # fid -> (overlaps, dpi)
+        self._remote_fixes: dict = {}
+        self._multi = None  # MultiCanvas while the layout is drawn as separate figures
+        if self.remote:
+            from .remote_canvas import RemoteCanvas, RemoteToolbar
+            self.canvas = RemoteCanvas(self.figure)
+            self.canvas.listener = self._on_remote
+            self._single = self.canvas
+            self.toolbar = RemoteToolbar(self)
+            self.toolbar.tool.connect(self._remote_tool)
+            self.toolbar.saveRequested.connect(self._remote_save)
+        else:
+            self.canvas = _Canvas(self.figure)
+            self.canvas.setFocusPolicy(Qt.ClickFocus)  # matplotlib keys (p, o, h, ...) after a click
+            self.toolbar = NavigationToolbar2QT(self.canvas, self)
         # very many lines: images drawn by helper processes (drawing.LinesLayer, rasterize.py)
         self.use_layers = True
         self._layer_timer = QTimer(self, singleShot=True, timeout=self._start_layers)
         self._layer_poll = QTimer(self, timeout=self._poll_layers)
-        self.canvas.mpl_connect("draw_event", self._on_draw_event)
+        if not self.remote:
+            self.canvas.mpl_connect("draw_event", self._on_draw_event)
         self._layer_box = QWidget(self.canvas)
         box = QHBoxLayout(self._layer_box)
         box.setContentsMargins(8, 4, 4, 4)
@@ -475,7 +474,7 @@ class FigureView(QWidget):
         zl.setSpacing(2)
         self.zoom_label = QToolButton()
         self.zoom_label.setAutoRaise(True)
-        self.zoom_label.setToolTip("Zoom of the view (Ctrl + mouse wheel); click: fit (100 %).\n"
+        self.zoom_label.setToolTip("Zoom of the view (Ctrl + mouse wheel); click: back to 100 %.\n"
                                    "The figure keeps its size - this only looks closer. matplotlib's own zoom /\n"
                                    "pan (toolbar) still move the data inside the plots.")
         self.zoom_label.clicked.connect(lambda: self.set_zoom(1.0))
@@ -488,6 +487,15 @@ class FigureView(QWidget):
             zl.addWidget(b)
             if text != "+":
                 zl.addWidget(self.zoom_label)
+        for text, how, tip in (("\u2194", "width", "Zoom so that the figure's width fills the window"),
+                               ("\u2195", "height", "Zoom so that the figure's height fills the window"),
+                               ("\u2922", "all", "Zoom so that the whole figure fits into the window")):
+            b = QToolButton()
+            b.setText(text)
+            b.setAutoRaise(True)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, h=how: self.zoom_to_fit(h))
+            zl.addWidget(b)
         self.zoom_box = zoom_box
         self._set_overlap_status()
 
@@ -555,7 +563,12 @@ class FigureView(QWidget):
         self.holder = _PageHolder(self.canvas, self.scroll)
         self.scroll.setWidget(self.holder)
         self.canvas.zoom_request = self.zoom_by
-        self.canvas.background_draw = self._background_draw
+        if self.remote:  # the notes stay at the top left of what is visible
+            for box_ in (self._layer_box, self._draw_box):
+                box_.setParent(self.scroll.viewport())
+                box_.move(10, 10)
+        else:
+            self.canvas.background_draw = self._background_draw
         layout.addWidget(self.scroll, 1)
         self.holder.set_page(page_size_cm(self.options()))
         self._show_zoom()
@@ -677,6 +690,10 @@ class FigureView(QWidget):
     def redraw(self) -> None:
         """Build and draw the figure in a background thread; the window keeps showing
         the previous picture meanwhile (quick figures appear at once)."""
+        if self.remote:
+            self._dirty = False
+            self._remote_redraw()
+            return
         self._dirty = False
         self._cancel_layers()
         self._render_gen = getattr(self, "_render_gen", 0) + 1
@@ -687,67 +704,16 @@ class FigureView(QWidget):
             return
         opts = self.options()
         args = (self._vars, self._results, opts, self._prepared)
-        unfreeze_layout(self.figure)
-        auto = opts.page == AUTO_PAGE
-        if auto and self.holder.auto_inches is not None:  # start again from the window's size
-            self.holder.auto_inches = None
-            self.holder.place()
         w, h = canvas.get_width_height(physical=True)
         key = (w, h, self.figure.dpi)
-        start_inches = tuple(self.figure.get_size_inches())
         box = {}
 
         def run():
-            from matplotlib.backends.backend_agg import RendererAgg
-            try:
-                render(self.figure, *args, cancelled=lambda: gen != self._render_gen or self._stop_drawing,
-                       layers=self.use_layers)
-
-                def draw(_previous, light=True):
-                    """light: without the data (images, lines, meshes) - only the texts' places
-                    matter for finding overlaps, and drawing the data is the slow part."""
-                    fig = self.figure
-                    hidden = _hide_data(fig) if light else []
-                    try:
-                        r = RendererAgg(int(round(fig.bbox.width)), int(round(fig.bbox.height)), fig.dpi)
-                        t = time.perf_counter()
-                        fig.draw(r)
-                        if not light:
-                            canvas.last_draw_seconds = time.perf_counter() - t
-                    finally:
-                        for a in hidden:
-                            a.set_visible(True)
-                    return r
-
-                def grow():
-                    wi, hi = self.figure.get_size_inches()
-                    if max(wi, hi) > 4 * max(start_inches) or max(wi, hi) * self.figure.dpi > 9000:
-                        return False
-                    self.figure.set_size_inches(wi * 1.2, hi * 1.2, forward=False)
-                    return True
-                if opts.avoid_overlaps and self._results:
-                    box["fixes"], box["overlaps"], renderer = textfit.fix(self.figure, draw,
-                                                                          grow=grow if auto else None)
-                    grown = tuple(self.figure.get_size_inches())
-                    if auto and (grown[0] > start_inches[0] + 1e-6 or grown[1] > start_inches[1] + 1e-6):
-                        box["grown"] = grown
-                else:
-                    renderer = draw(None)
-                    box["overlaps"], box["fixes"] = textfit.find_overlaps(self.figure, renderer), []
-                # the layout is done: keep it (redraws after zooming / panning skip matplotlib's
-                # layout, often the slowest part with many subplots) and draw with the data
-                freeze_layout(self.figure)
-                if "grown" not in box:
-                    renderer = draw(None, light=False)
-                    try:  # (where the texts really are now, for the overlap count and outlines)
-                        box["overlaps"] = textfit.find_overlaps(self.figure, renderer)
-                    except Exception:  # noqa: BLE001
-                        pass
-                box["renderer"] = renderer
-            except RenderCancelled:
-                box["cancelled"] = True
-            except Exception as e:  # noqa: BLE001 - drawn into the figure afterwards
-                box["error"] = e
+            timing = {}
+            box.update(build(self.figure, *args[:3], cancelled=lambda: gen != self._render_gen or self._stop_drawing,
+                             layers=self.use_layers, timing=timing))
+            if "draw" in timing:
+                canvas.last_draw_seconds = timing["draw"]
 
         self._stop_drawing = False
         canvas.busy = True
@@ -791,19 +757,15 @@ class FigureView(QWidget):
         poll()
 
     # ------------------------------------------------ zooming the view
-    MAX_PIXELS = 7000  # the canvas is at most this many logical pixels wide / high
+    MAX_SIDE = 30000         # physical pixels per side of one picture (the drawing library's limit is 32768)
+    MAX_AREA = 150_000_000   # physical pixels of all pictures together (4 bytes each)
 
     def zoom_by(self, factor: float, anchor=None) -> None:
         self.set_zoom(self.holder.zoom * factor, anchor)
 
     def set_zoom(self, zoom: float, anchor=None) -> None:
         """anchor: a point in the canvas (logical pixels) to keep under the mouse."""
-        inches = self.holder.inches()
-        window_mode = self.holder.page_cm is None and self.holder.auto_inches is None
-        vp = self.scroll.viewport()
-        base, _, _ = fit_geometry(max(vp.width(), 50), max(vp.height(), 50), inches, 1.0, window_mode)
-        largest = self.MAX_PIXELS / max(inches[0] * base, inches[1] * base, 1.0)
-        zoom = float(min(max(zoom, 0.25), max(1.0, largest)))
+        zoom = float(min(max(zoom, self._smallest_zoom()), max(1.0, self._largest_zoom())))
         if abs(zoom - 1.0) < 0.03:
             zoom = 1.0
         old = self.holder.zoom
@@ -820,6 +782,47 @@ class FigureView(QWidget):
             hbar.setValue(int((anchor.x() * k) + self.canvas.x() - vx))
             vbar.setValue(int((anchor.y() * k) + self.canvas.y() - vy))
         self._show_zoom()
+
+    def _base_scale(self) -> float:
+        """Logical pixels per inch at 100 %."""
+        inches = self.holder.inches()
+        window_mode = self.holder.page_cm is None  # (Size "Auto" too: 100 px per inch at 100 %)
+        vp = self.scroll.viewport()
+        base, _, _ = fit_geometry(max(vp.width(), 50), max(vp.height(), 50), inches, 1.0, window_mode)
+        return base
+
+    def _largest_zoom(self) -> float:
+        """As far as the pictures may grow: one picture per side, all of them together in area."""
+        inches = self.holder.inches()
+        base = self._base_scale() * (self.canvas.device_pixel_ratio or 1.0)
+        canvases = self._remote_canvases() if self.remote else [self.canvas]
+        biggest = max((c.figure.get_size_inches() for c in canvases), key=lambda s: max(s))
+        side = self.MAX_SIDE / max(max(biggest) * base, 1.0)
+        area = (self.MAX_AREA / max(inches[0] * inches[1] * base * base, 1.0)) ** 0.5
+        return min(side, area)
+
+    def _smallest_zoom(self) -> float:
+        return min(0.25, self._fit_zoom("all") * 0.5)
+
+    def _fit_zoom(self, how: str) -> float:
+        inches = self.holder.inches()
+        vp = self.scroll.viewport()
+        base = max(self._base_scale(), 1e-6)
+        bar = self.scroll.verticalScrollBar().sizeHint().width()
+        margin = 2 * 12 + 2
+        zw = (max(vp.width(), 50) - margin) / (inches[0] * base)
+        zh = (max(vp.height(), 50) - margin) / (inches[1] * base)
+        if how == "width":  # (the other direction may then need a scroll bar)
+            return (max(vp.width(), 50) - margin - (bar if zw * inches[1] * base > vp.height() else 0)) / (inches[0] * base)
+        if how == "height":
+            return (max(vp.height(), 50) - margin - (bar if zh * inches[0] * base > vp.width() else 0)) / (inches[1] * base)
+        return min(zw, zh)
+
+    def zoom_to_fit(self, how: str) -> None:
+        """The view zoomed so that the figure's width / height / all of it fills the window."""
+        self.set_zoom(self._fit_zoom(how))
+        self.scroll.horizontalScrollBar().setValue(0)
+        self.scroll.verticalScrollBar().setValue(0)
 
     def _show_zoom(self) -> None:
         self.zoom_label.setText(f"{self.holder.zoom * 100:.0f} %")
@@ -854,6 +857,14 @@ class FigureView(QWidget):
         self.canvas.update()
 
     def _set_overlap_status(self) -> None:
+        if self.remote:
+            self._overlap_status_widgets()
+            return
+        self._overlap_status_widgets()
+        self.canvas.outlines = [bb for o in self.overlaps for bb in o.boxes] if self.show_outlines else []
+        self.canvas.outlines_dpi = self.figure.dpi
+
+    def _overlap_status_widgets(self) -> None:
         n = len(self.overlaps)
         b = self.overlap_button
         b.setText("\u2713 texts clear" if not n else f"\u26a0 {n} overlap{'s' * (n != 1)}")
@@ -880,12 +891,15 @@ class FigureView(QWidget):
             menu.addSection("Overlaps")
             for o in self.overlaps[:20]:
                 menu.addAction(o.text).setEnabled(False)
-        self.canvas.outlines = [bb for o in self.overlaps for bb in o.boxes] if self.show_outlines else []
-        self.canvas.outlines_dpi = self.figure.dpi
 
     def _toggle_outlines(self, on: bool) -> None:
         self.show_outlines = on
         self._set_overlap_status()
+        if self.remote:
+            for c in self._remote_canvases():
+                ovs = self._remote_overlaps.get(c.fid, [])
+                c.outlines = [bb for o in ovs for bb in o.boxes] if on else []
+                c.update()
         self.canvas.update()
 
     def _background_draw(self) -> None:
@@ -940,12 +954,256 @@ class FigureView(QWidget):
 
     def stop_drawing(self) -> None:
         self._stop_drawing = True
+        if self.remote:
+            for c in self._remote_canvases():
+                if c.fid in self._remote_pending:
+                    c.send("cancel")
+
+    # ------------------------------------------- drawn in the figure process
+    def figure_processes_changed(self) -> None:
+        """Settings -> Figure processes changed: the extra processes end, the helpers of the
+        others follow the new number, separate figures are spread anew."""
+        if not self.remote:
+            from .. import rasterize
+            rasterize.shutdown()  # (started again, with the new number, when needed)
+            return
+        from .remote_canvas import POOL, helper_processes
+        if self._multi is not None:
+            self._multi.set_count(0, 1)  # (new canvases: spread over the new number of processes)
+        POOL.trim(_procs())
+        POOL.set_helpers(helper_processes())
+        if self._results:
+            self._on_option_changed()
+
+    def _trim_idle_processes(self, gen) -> None:
+        """A single figure for a while: the processes of separate figures end (memory)."""
+        from .remote_canvas import POOL
+        if gen == getattr(self, "_remote_gen", 0) and self.canvas is self._single:
+            POOL.trim(1)
+
+    def _remote_canvases(self) -> list:
+        return list(self._multi.canvases) if self._multi is not None and self.canvas is self._multi else [self.canvas]
+
+    def _use_canvas(self, canvas) -> None:
+        """Show this canvas (the single one, or the MultiCanvas) in the page holder."""
+        if self.canvas is canvas:
+            return
+        old = self.canvas
+        old.hide()
+        canvas.setParent(self.holder)
+        canvas.zoom_request = self.zoom_by
+        self.canvas = canvas
+        self.holder.canvas = canvas
+        canvas.show()
+        self.holder.place()
+
+    def _separate_groups(self, opts):
+        """[(group title, file indices)] if the layout is repeated per group as separate
+        figures (Layout -> whole layout -> separate figures), else None."""
+        from .. import layout as layout_mod
+        from ..render import split_groups
+        spec = opts.layout or {}
+        if not layout_mod.is_active(spec):
+            return None
+        rep = layout_mod.repeats(spec).get(layout_mod.ALL)
+        if not rep or not rep.get("separate") or not self._results:
+            return None
+        groups, _errors = split_groups(rep["by"], self._results)
+        return (groups, rep) if groups else None
+
+    def _remote_redraw(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        from .. import layout as layout_mod
+        opts = self.options()
+        # (Size "Auto": the figure works out its own size; until then the last one stays - no jumps)
+        self._remote_gen = getattr(self, "_remote_gen", 0) + 1
+        gen = self._remote_gen
+        self._remote_pending = {}
+        self._remote_overlaps, self._remote_fixes = {}, {}
+        variables = self._vars
+        results = _shared_results(self._results, variables)
+        sep = self._separate_groups(opts)
+        if sep is None:
+            self._use_canvas(self._single)
+            if self._multi is not None and self._multi.canvases:
+                self._multi.set_count(0, 1)  # (their figures in the other processes: gone)
+            QTimer.singleShot(IDLE_PROCESS_MS, lambda g=gen: self._trim_idle_processes(g))
+            c = self.canvas
+            c._size_sent = c.size_now()  # (the size goes with the render)
+            if c.send("render", gen, variables, results, asdict(opts), c.size_now()):
+                self._remote_pending[c.fid] = gen
+        else:
+            from .remote_canvas import MultiCanvas
+            groups, rep = sep
+            if self._multi is None:
+                self._multi = MultiCanvas(Figure())
+                self._multi.listener = self._on_remote
+                self._multi.figure = self.figure
+            _nr, nc = layout_mod.arrangement(len(groups), rep["arrange"], rep["ncols"])
+            self._use_canvas(self._multi)
+            auto = opts.page == AUTO_PAGE
+            multi = self._multi
+            multi.natural = auto
+            multi.new_sizes = {}  # (Size "Auto": the new sizes are used once all of them are known)
+            multi.set_count(len(groups), nc)
+            if auto:
+                self.holder.auto_inches = multi.total_inches()  # (the last sizes - or a guess for new ones)
+            self.holder.place()
+            spec = json.loads(json.dumps(opts.layout))
+            spec.get("repeat", {}).pop(layout_mod.ALL, None)
+            template = (spec.get("titles") or {}).get(layout_mod.ALL, "") or "{group}"
+            for c, (title, idx) in zip(self._multi.canvases, groups):
+                sub = json.loads(json.dumps(spec))
+                sub.setdefault("titles", {})[layout_mod.ALL] = template.replace("{group}", title)
+                sub_opts = dc_replace(opts, layout=sub)  # (Size "Auto": each its own natural size)
+                c._size_sent = c.size_now()  # (the size goes with the render)
+                # (no images by helper processes here: the figures are drawn in parallel already, and
+                # every figure process would start helpers of its own)
+                if c.send("render", gen, variables, [results[i] for i in idx], asdict(sub_opts), c.size_now(), False):
+                    self._remote_pending[c.fid] = gen
+        if not self._remote_pending:  # (the process could not be reached)
+            self._draw_note.setText("The figure process could not be started - Settings: draw figures here")
+            self._draw_box.show()
+            return
+        QTimer.singleShot(200, lambda g=gen: self._remote_note(g))
+
+    def _remote_note(self, gen) -> None:
+        if gen == getattr(self, "_remote_gen", 0) and self._remote_pending:
+            n = len(self._remote_canvases())
+            self._draw_note.setText("Drawing the figure…" if n == 1 else
+                                    f"Drawing {n} figures in {min(n, _procs())} processes…")
+            self._draw_box.show()
+            self._draw_box.raise_()
+
+    def _on_remote(self, canvas, msg) -> None:
+        kind = msg[0]
+        if kind == "frame":
+            if self._remote_pending.get(canvas.fid) == msg[2]:
+                del self._remote_pending[canvas.fid]
+                if not self._remote_pending:
+                    self._draw_box.hide()
+        elif kind == "status":
+            st = msg[2]
+            if st.get("gen") != getattr(self, "_remote_gen", 0):
+                return
+            if "grown" in st and self.canvas is canvas:  # Size "Auto": shown at the size it wants (drawn then)
+                self.holder.auto_inches = st["grown"]
+                self.holder.place()
+                canvas.send_size(force=True)
+            elif "grown" in st and self._multi is not None and self.canvas is self._multi:
+                multi = self._multi
+                multi.new_sizes[canvas.fid] = st["grown"]
+                if len(multi.new_sizes) == len(multi.canvases):  # all know their size: arranged, then drawn
+                    multi.sizes = dict(multi.new_sizes)
+                    self.holder.auto_inches = multi.total_inches()
+                    self.holder.place()
+                    multi.place_now()
+                    for c in multi.canvases:
+                        c.send_size(force=True)
+            self._remote_fixes[canvas.fid] = st.get("fixes", [])
+            self._set_remote_overlaps(canvas, st.get("overlaps", []), st.get("dpi"))
+        elif kind == "overlaps":
+            self._set_remote_overlaps(canvas, msg[2], msg[3])
+        elif kind == "message":
+            self.toolbar.set_message(msg[2])
+        elif kind == "mode":
+            self.toolbar.set_mode(msg[2])
+        elif kind == "layers":
+            if msg[2]:
+                self._layer_note.setText(f"Drawing {msg[2]} in {msg[3]} processes…")
+                self._layer_box.show()
+                self._layer_box.raise_()
+            else:
+                self._layer_box.hide()
+        elif kind in ("saved", "image"):
+            done = getattr(self, "_save_waiting", None)
+            if done is not None:
+                done(canvas, msg)
+        elif kind == "error":
+            print(msg[2])
+        elif kind == "died":
+            self._remote_pending = {}
+            self._draw_box.hide()
+            QTimer.singleShot(500, self.redraw)  # (a new process is started)
+
+    def _set_remote_overlaps(self, canvas, items, dpi) -> None:
+        from matplotlib.transforms import Bbox
+        ovs = [textfit.Overlap(text, [Bbox.from_bounds(*b) for b in boxes], kind) for text, kind, boxes in items]
+        self._remote_overlaps[canvas.fid] = ovs
+        self.overlaps = [o for c in self._remote_canvases() for o in self._remote_overlaps.get(c.fid, [])]
+        self.fixes = list(dict.fromkeys(f for c in self._remote_canvases() for f in self._remote_fixes.get(c.fid, [])))
+        self._set_overlap_status()
+        canvas.outlines = [bb for o in ovs for bb in o.boxes] if self.show_outlines else []
+        canvas.outlines_dpi = dpi
+        canvas.update()
+
+    def _remote_tool(self, name, arg) -> None:
+        for c in self._remote_canvases():  # (separate figures: all of them)
+            c.send("tool", name, arg)
+
+    def _remote_save(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        import os
+        canvases = self._remote_canvases()
+        filters = "PNG image (*.png);;PDF (*.pdf);;SVG (*.svg);;JPEG (*.jpg)"
+        path, chosen = QFileDialog.getSaveFileName(self, "Save the figure", os.path.expanduser("~/figure.png"), filters)
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower() or ".png"
+        if not os.path.splitext(path)[1]:
+            path += ext
+        dpi = getattr(self.figure, "_original_dpi", None) or 100.0
+        dpi = max(float(dpi), 100.0)
+        self._save_token = token = getattr(self, "_save_token", 0) + 1
+        if len(canvases) == 1:
+            def done(canvas, msg):
+                if msg[0] == "saved" and msg[2] == token:
+                    self._save_waiting = None
+                    if msg[4]:
+                        QMessageBox.warning(self, "Could not save", msg[4])
+            self._save_waiting = done
+            canvases[0].send("save", path, dpi, token)
+            return
+        if ext not in (".png", ".jpg", ".jpeg"):  # separate figures: one file each
+            stem = os.path.splitext(path)[0]
+            for k, c in enumerate(canvases):
+                c.send("save", f"{stem}_{k + 1}{ext}", dpi, token)
+            self._save_waiting = None
+            return
+        images: dict = {}
+
+        def collect(canvas, msg):  # separate figures as one picture: put together here
+            if msg[0] != "image" or msg[2] != token:
+                return
+            img = QImage()
+            img.loadFromData(msg[4])
+            images[canvas.fid] = img
+            if len(images) < len(canvases):
+                return
+            self._save_waiting = None
+            nc = self._multi.ncols
+            nr = -(-len(canvases) // nc)
+            cw = max(i.width() for i in images.values())
+            ch = max(i.height() for i in images.values())
+            out = QImage(cw * nc, ch * nr, QImage.Format_RGB32)
+            out.fill(Qt.white)
+            p = QPainter(out)
+            for k, c in enumerate(canvases):
+                r, col = divmod(k, nc)
+                p.drawImage(col * cw, r * ch, images[c.fid])
+            p.end()
+            if not out.save(path):
+                QMessageBox.warning(self, "Could not save", path)
+        self._save_waiting = collect
+        for c in canvases:
+            c.send("image", dpi, token)
 
     def wait_drawn(self, timeout: float = 60.0) -> None:
         """Wait until a background drawing is shown (for code that needs the finished figure)."""
         from PySide6.QtWidgets import QApplication
         end = time.perf_counter() + timeout
-        while self.canvas.busy and time.perf_counter() < end:
+        while (self.canvas.busy or self._remote_pending) and time.perf_counter() < end:
             QApplication.processEvents()
             time.sleep(0.01)
 
@@ -978,7 +1236,7 @@ class FigureView(QWidget):
         if started:
             kinds = {getattr(layer, "what", "lines") for layer in layers_of(self.figure) if layer.request is not None}
             what = " and ".join(sorted(kinds)) or "lines"
-            self._layer_note.setText(f"Drawing {what} on {rasterize.workers()} cores…")
+            self._layer_note.setText(f"Drawing {what} in {rasterize.workers()} processes…")
             self._layer_box.show()
             self._layer_box.raise_()
             self._layer_poll.start(40)
@@ -995,6 +1253,11 @@ class FigureView(QWidget):
             self._layer_box.hide()
 
     def _cancel_layers(self) -> None:
+        if self.remote:
+            for c in self._remote_canvases():
+                c.send("cancel_layers")
+            self._layer_box.hide()
+            return
         for layer in layers_of(self.figure):
             layer.cancel()
         self._layer_poll.stop()

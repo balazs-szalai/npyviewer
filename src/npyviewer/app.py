@@ -79,4 +79,18 @@ def main(argv=None) -> int:
     rasterize.shutdown()  # helper processes for drawing very many lines
     from . import procpool
     procpool.shutdown()  # helper processes for computing
-    return code
+    try:
+        from .widgets import remote_canvas
+        remote_canvas.POOL.close()  # the figure processes
+    except Exception:  # noqa: BLE001
+        pass
+    # end now: a computation still running in a thread must not keep the (invisible)
+    # program alive until it is done. Settings are written first.
+    from PySide6.QtCore import QSettings
+    QSettings().sync()
+    from . import shm
+    shm.cleanup()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.flush()
+    os._exit(code)

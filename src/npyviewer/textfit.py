@@ -124,7 +124,15 @@ def collect(fig, renderer) -> list[Item]:
                 items.append(Item(ax, "legend", [legend.get_window_extent(renderer)]))
             except Exception:  # noqa: BLE001
                 pass
+    special = {id(getattr(fig, k, None)) for k in ("_suptitle", "_supxlabel", "_supylabel")}
+    for sf in getattr(fig, "subfigs", []) or []:  # titles of blocks (subfigures)
+        if getattr(sf, "_suptitle", None) is not None:
+            boxes = _visible_text_boxes([sf._suptitle], renderer)
+            if boxes:
+                items.append(Item(None, "title of a block", boxes))
     for t in fig.texts:
+        if id(t) in special:
+            continue
         boxes = _visible_text_boxes([t], renderer)
         if boxes:
             items.append(Item(None, "figure text", boxes))
@@ -186,7 +194,7 @@ def find_overlaps(fig, renderer) -> list[Overlap]:
                                f"{b.height / fig.dpi * 2.54:.1f} cm)", [b], "squeezed", (ax,)))
     # 0b. legends covering most of their plot
     for it in items:
-        if it.what == "legend" and it.ax is not None:
+        if it.what == "legend" and it.ax is not None and not getattr(it.ax, "_npyviewer_user_legend", False):
             area = max(it.ax.bbox.width * it.ax.bbox.height, 1.0)
             lb = it.boxes[0]
             if lb.width * lb.height > 0.45 * area:
@@ -386,9 +394,9 @@ def fix(fig, draw, grow=None) -> tuple[list[str], list[Overlap], object]:
                 done.append(f"legend of {axes_name(o.axes[0])} left out (too big for the plot)")
         renderer = draw(renderer)
         overlaps = find_overlaps(fig, renderer)
-    if grow is not None:  # Size "Auto": more room instead of smaller text
+    if grow is not None:  # Size "Auto": more room instead of smaller text (until they fit)
         start = fig.get_size_inches().copy()
-        for _ in range(8):
+        for _ in range(60):
             if not any(o.kind in ROOM_KINDS for o in overlaps):
                 break
             if not grow():

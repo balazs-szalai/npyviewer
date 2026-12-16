@@ -22,7 +22,7 @@ from matplotlib.gridspec import GridSpecFromSubplotSpec
 
 from . import heatmap_core
 from . import overlays
-from .plotspec import HEATMAPS, MARKS, Variable
+from .plotspec import FORCED_HEATMAPS, HEATMAPS, MARKS, Variable
 
 STYLES = {
     "Lines": dict(ls="-"),
@@ -216,7 +216,8 @@ def _limits(values: np.ndarray, robust: bool, log: bool) -> tuple[float, float]:
 
 
 # -------------------------------------------------------------- line plots ---
-def _plot_lines(ax, name, value, x, style, opts, color=None, ls=None, suffix=""):
+def _plot_lines(ax, name, value, x, style, opts, color=None, ls=None, suffix="", exact=False):
+    """exact: `name` is the user's legend text - used as it is (no [j], Re / Im prefixes)."""
     y = _numeric(value, opts.complex_mode)
     label = name + suffix
     if y.ndim == 0:
@@ -233,7 +234,8 @@ def _plot_lines(ax, name, value, x, style, opts, color=None, ls=None, suffix="")
                 y = y.T
         elif y.shape[0] < y.shape[1]:
             y = y.T
-        labels = [f"{name}[{j}]{suffix}" for j in range(y.shape[1])]
+        labels = [label if exact and j == 0 else "_nolegend_" if exact else f"{name}[{j}]{suffix}"
+                  for j in range(y.shape[1])]
     xs = x if x is not None else np.arange(y.shape[0])
     if len(xs) != y.shape[0]:
         raise ValueError(f"length {y.shape[0]} does not match X length {len(xs)}")
@@ -249,15 +251,15 @@ def _plot_lines(ax, name, value, x, style, opts, color=None, ls=None, suffix="")
         if col.dtype.kind != "c":
             add_line(ax, xs, col, label=lab, **kw)
         elif mode == "Re & Im":
-            line = add_line(ax, xs, col.real, label=f"Re {lab}", **kw)
+            line = add_line(ax, xs, col.real, label=lab if exact else f"Re {lab}", **kw)
             dashed = {**kw, "color": line.get_color(), "alpha": 0.6}
             if dashed.get("ls") != "none":
                 dashed["ls"] = "--"
-            add_line(ax, xs, col.imag, label=f"Im {lab}", **dashed)
+            add_line(ax, xs, col.imag, label="_nolegend_" if exact else f"Im {lab}", **dashed)
         else:
             f = {"Abs": np.abs, "Phase": np.angle, "Re": np.real, "Im": np.imag}[mode]
             prefix = {"Abs": "|·| ", "Phase": "arg ", "Re": "Re ", "Im": "Im "}[mode]
-            add_line(ax, xs, f(col), label=prefix + lab, **kw)
+            add_line(ax, xs, f(col), label=lab if exact else prefix + lab, **kw)
 
 
 def column_x(variables: list[Variable], col: int) -> Variable | None:
@@ -278,11 +280,55 @@ def xs_for(results: Results, xvar: Variable | None) -> list:
 
 
 def heat_value(var: Variable, results: Results):
-    """(the 2-D array a variable shows as a heatmap, note) - or (None, None).
+    """(the 2-D array a variable shows as a heatmap, note) - or (None, None)."""
+    Z, note, _ = heat_data(var, results)
+    return Z, note
 
-    A heatmap is drawn for ONE 2-D array: the same for all files (fstack(y), any
-    computation over files) or the value of the only file. Groups (fstack(y, by=...))
-    give one array per group: the first is shown (split the subplot by the group)."""
+
+def heat_data(var: Variable, results: Results):
+    """(the 2-D array a variable shows as a heatmap, note, the results its rows stand for)
+    - or (None, note or None, results).
+
+    Style "Lines / heatmap" (automatic): a heatmap for ONE 2-D array - the same for all files
+    (fstack(y), any computation over files) or the value of the only file. Groups
+    (fstack(y, by=...)) give one array per group: the first is shown.
+    Style "Heatmap": also the 1-D arrays of the files (or of the groups, e.g. fmean(y, by=T))
+    stacked as rows - their y then comes from those files' / groups' values.
+    Style "Lines": never a heatmap."""
+    display = getattr(var, "display", "lines")
+    if not results or display == "line":
+        return None, None, results
+    Z, note = _auto_heat_value(var, results)
+    if Z is not None or display not in FORCED_HEATMAPS:
+        return Z, note, results
+    return _stacked_rows(var, results)
+
+
+def _stacked_rows(var: Variable, results: Results):
+    """Style "Heatmap" for 1-D arrays: one row per file (or per group of files sharing one
+    array, e.g. fmean(y, by=T)): (Z, None, results of the rows) or (None, message, results)."""
+    if len(results) < 2 or _shared_value(var.name, results) is not None:
+        return None, (f"{var.name}: Heatmap needs a 2-D array, or a 1-D array per file "
+                      "(one row per file)"), results
+    distinct = _distinct(var.name, results)
+    rows = [results[i] for i, _ in distinct] if distinct is not None else list(results)
+    arrays = []
+    for label, values in rows:
+        v = values.get(var.name)
+        if isinstance(v, Exception):
+            return None, f"{var.name} [{label}]: {v}", results
+        a = np.asarray(v)
+        if a.ndim != 1:
+            return None, f"{var.name}: Heatmap of the files' values needs a 1-D array per file (shape {a.shape})", results
+        arrays.append(a)
+    if len({len(a) for a in arrays}) != 1:
+        return None, f"{var.name}: the files' arrays differ in length - no heatmap of them", results
+    if len(arrays) < 2 or len(arrays[0]) < 2:
+        return None, f"{var.name}: too few values for a heatmap", results
+    return np.stack(arrays), None, rows
+
+
+def _auto_heat_value(var: Variable, results: Results):
     if not results:
         return None, None
     v = _shared_value(var.name, results)
@@ -297,7 +343,7 @@ def heat_value(var: Variable, results: Results):
                 if _is_map(first):
                     v = first
                     note = (f"{var.name}: {len(distinct)} different 2-D arrays (groups) - showing the first; "
-                            "Files → Split by shows each")
+                            "Layout → repeat per group shows each")
     return (v, note) if _is_map(v) else (None, None)
 
 
@@ -394,10 +440,10 @@ def _plot_heatmap(fig, ax, var, results, xvar, opts, layers: bool = False) -> li
     or a position for every point; y: var.heat_y likewise (empty: the row number).
     1-D positions on both axes: rows as strips (Heatmap rows / Same y options); any
     2-D positions: every point at its own place (pcolormesh)."""
-    Z, note = heat_value(var, results)
+    Z, note, results = heat_data(var, results)  # (results: what the rows stand for - files or groups)
     errors = [note] if note else []
     if Z is None:
-        return [f"{var.name}: no 2-D value to draw as a heatmap"]
+        return errors or [f"{var.name}: no 2-D value to draw as a heatmap"]
     Z = _numeric(Z, opts.complex_mode, for_image=True).astype(float, copy=False)
     nr, nc = Z.shape
     if xvar is None:
@@ -580,14 +626,15 @@ def _new_axes(fig, slot, members):
     """Axes for a subplot slot (with projection axes if a member wants them)."""
     if any(v.display == "heatmap_proj" for v in members):
         sub = slot.subgridspec(2, 2, width_ratios=[4, 1], height_ratios=[1, 4])
-        ax = fig.add_subplot(sub[1, 0])
-        top = fig.add_subplot(sub[0, 0], sharex=ax)
-        right = fig.add_subplot(sub[1, 1], sharey=ax)
+        host = layout.figure_of(slot, fig)
+        ax = host.add_subplot(sub[1, 0])
+        top = host.add_subplot(sub[0, 0], sharex=ax)
+        right = host.add_subplot(sub[1, 1], sharey=ax)
         top.tick_params(labelbottom=False)
         right.tick_params(labelleft=False)
         ax._npyviewer_proj = (top, right)
         return ax
-    return fig.add_subplot(slot)
+    return layout.figure_of(slot, fig).add_subplot(slot)
 
 
 def _subset(ctx, idx: list[int]):
@@ -672,7 +719,67 @@ def _draw_members(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
 
 
 def _has_heatmap(members, results) -> bool:
-    return any(heat_value(v, results)[0] is not None for v in members)
+    return any(v.display in FORCED_HEATMAPS or heat_value(v, results)[0] is not None for v in members)
+
+
+def _is_heat(var, results) -> bool:
+    if var.display in FORCED_HEATMAPS:
+        return True
+    return var.display != "line" and heat_value(var, results)[0] is not None
+
+
+def _rows_as_lines(var, results: Results, xs, colors):
+    """Style "Lines" for ONE 2-D array (the same for all files, or the only file's value):
+    one line per row (rows along the X) - as if every row were a file:
+    (results, xs, colors) or None."""
+    shared = _shared_value(var.name, results)
+    if shared is None and len(results) == 1:
+        shared = results[0][1].get(var.name)
+    if not _is_map(shared):
+        return None
+    x = next((x for x in xs if not isinstance(x, Exception)), None)
+    Z = np.asarray(shared)
+    if x is not None and Z.shape[1] != len(x) and Z.shape[0] == len(x):
+        Z = Z.T
+    n = Z.shape[0]
+    per_file = n == len(results) and n > 1  # e.g. fstack(y): row k = file k
+    if per_file:
+        rows = [(label, {**values, var.name: Z[k]}) for k, (label, values) in enumerate(results)]
+        row_colors = list(colors)
+    else:
+        rows = [(f"{var.name}[{k}]", {var.name: Z[k]}) for k in range(n)]
+        if n <= 10:
+            row_colors = [f"C{k}" for k in range(n)]
+        else:
+            import matplotlib.pyplot as _plt  # noqa: F401 - (colormaps)
+            cmap = matplotlib.colormaps["viridis"]
+            row_colors = [cmap(k / max(1, n - 1)) for k in range(n)]
+    return rows, [x] * n, row_colors
+
+
+def _note_layer(ax, var, before) -> None:
+    """Remember the artists a variable just drew (Plot setup -> Layer)."""
+    layer = int(getattr(var, "layer", 0) or 0)
+    owned = getattr(ax, "_npyviewer_layered", None)
+    if owned is None:
+        owned = ax._npyviewer_layered = []
+    for a in ax.get_children():
+        if id(a) not in before:
+            owned.append((layer, a, a.get_zorder()))
+
+
+def _apply_layers(ax) -> None:
+    """Plot setup -> Layer: the variables of a subplot drawn in the order of their layers
+    (higher on top) - all between the axes' background and the legend; within a layer
+    matplotlib's own order (heatmaps below lines below marks)."""
+    owned = getattr(ax, "_npyviewer_layered", None)
+    if not owned or not any(layer for layer, _, _ in owned):
+        return
+    levels = sorted({layer for layer, _, _ in owned})
+    width = 2.4 / len(levels)  # (below the spines, 2.5)
+    for layer, artist, z in owned:
+        k = levels.index(layer)
+        artist.set_zorder(k * width + min(max(z, 0.0), 4.0) / 4.0 * width * 0.9)
 
 
 def _make_cell(fig, slot, members, ctx):
@@ -722,61 +829,150 @@ def _panel_ctx(ctx, idx):
 
 
 def _draw_core(fig, ax, members, xvar, xs, ctx, vi0: int = 0):
-    results, nfiles, opts, style = ctx.results, ctx.nfiles, ctx.opts, ctx.style
-    fvar, fvals, colors = ctx.fvar, ctx.fvals, ctx.colors
+    results, opts, colors = ctx.results, ctx.opts, ctx.colors
     errors: list[str] = []
     marks = [v for v in members if v.display in MARKS]
     members = [v for v in members if v.display not in MARKS]
+    layered = any(getattr(v, "layer", 0) for v in marks + members)
+
+    def children():
+        return {id(a) for a in ax.get_children()} if layered else None
+
     for k, var in enumerate(marks):
+        before = children()
         errors += _draw_marks(ax, var, results, colors, vi0 + len(members) + k)
-    heat = [v for v in members if heat_value(v, results)[0] is not None]
+        if layered:
+            _note_layer(ax, var, before)
+    heat = [v for v in members if _is_heat(v, results)]
     lines = [v for v in members if v not in heat]
     if heat:
+        before = children()
         errors += _plot_heatmap(fig, ax, heat[0], results, xvar, opts, layers=getattr(ctx, "layers", False))
         errors += [f"{v.name}: only one heatmap per subplot" for v in heat[1:]]
+        if layered:
+            _note_layer(ax, heat[0], before)
     for k, var in enumerate(lines):
-        vi = vi0 + k
-        shared = _shared_value(var.name, results)
-        if shared is not None:  # e.g. fmean(y): the same for every file -> drawn once
-            fi = next((i for i in range(nfiles) if not isinstance(xs[i], Exception)), 0)
-            try:
-                if isinstance(xs[fi], Exception):
-                    raise xs[fi]
-                which = "(these files)" if getattr(ctx, "is_subset", False) else "(all files)"
-                _plot_lines(ax, f"{var.name} {which}", shared, xs[fi], style, opts,
-                            color=f"C{vi % 10}", ls="-")
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{var.name}: {e}")
-            continue
-        ctx.per_file_axes.append(ax)
-        v_results, v_xs, v_colors = results, xs, colors
-        distinct = _distinct(var.name, results)
-        if distinct is not None:  # e.g. fmean(y, by=T): one value per group -> one line per group
-            v_results = [(f"{var.name} group {g + 1} ({n} file{'s' * (n != 1)})", results[i][1])
-                         for g, (i, n) in enumerate(distinct)]
-            v_xs = [xs[i] for i, _ in distinct]
-            v_colors = ([f"C{g % 10}" for g in range(len(distinct))] if len(distinct) <= 10
-                        else [colors[i] for i, _ in distinct])
-        if len(v_results) >= MANY_FILES and _plot_many(ax, var, vi, v_results, v_xs, v_colors, style, opts,
-                                                       errors, ctx.cancelled, ctx.layers):
-            continue
-        for fi, (label, values) in enumerate(v_results):
-            if ctx.cancelled is not None and fi % 200 == 0 and ctx.cancelled():
-                raise RenderCancelled()
-            try:
-                if isinstance(v_xs[fi], Exception):
-                    raise v_xs[fi]
-                if nfiles == 1:
-                    _plot_lines(ax, var.name, values.get(var.name), v_xs[fi], style, opts,
-                                color=f"C{vi % 10}" if vi0 else None)
-                else:
-                    suffix = f" [{label}]" if len(lines) > 1 or vi0 else ""
-                    _plot_lines(ax, label if not suffix else var.name, values.get(var.name),
-                                v_xs[fi], style, opts, color=v_colors[fi],
-                                ls=LINESTYLES[vi % len(LINESTYLES)], suffix=suffix)
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{var.name} [{label}]: {e}" if nfiles > 1 else f"{var.name}: {e}")
+        before = children()
+        errors += _draw_line_variable(ax, var, vi0 + k, lines, results, xs, ctx, vi0)
+        if layered:
+            _note_layer(ax, var, before)
+    if layered:
+        _apply_layers(ax)
     return heat, lines, errors
+
+
+def _draw_line_variable(ax, var, vi, lines, results, xs, ctx, vi0) -> list[str]:
+    """One variable as lines: drawn once (the same for all files), one line per file / group,
+    or (Style "Lines" of one 2-D array) one line per row."""
+    nfiles, opts, style, colors = ctx.nfiles, ctx.opts, ctx.style, ctx.colors
+    errors: list[str] = []
+    rows = _rows_as_lines(var, results, xs, colors) if var.display == "line" else None
+    shared = None if rows is not None else _shared_value(var.name, results)
+    if shared is not None:  # e.g. fmean(y): the same for every file -> drawn once
+        fi = next((i for i in range(nfiles) if not isinstance(xs[i], Exception)), 0)
+        try:
+            if isinstance(xs[fi], Exception):
+                raise xs[fi]
+            which = "(these files)" if getattr(ctx, "is_subset", False) else "(all files)"
+            name = _legend_label(var, f"{var.name} {which}", results, {"n": nfiles})
+            _plot_lines(ax, name, shared, xs[fi], style, opts, color=f"C{vi % 10}", ls="-",
+                        exact=bool(var.label))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{var.name}: {e}")
+        return errors
+    ctx.per_file_axes.append(ax)
+    v_results, v_xs, v_colors = results, xs, colors
+    distinct = None
+    if rows is not None:  # one line per row of the 2-D array
+        v_results, v_xs, v_colors = rows
+        nf = len(v_results)
+    else:
+        nf = nfiles
+        distinct = _distinct(var.name, results)
+    if distinct is not None:  # e.g. fmean(y, by=T): one value per group -> one line per group
+        by = _by_name(var, results)
+        v_results = [(_legend_label(var, (f"{var.name}, {by} = {_short(results[i][1].get(by))}" if by else
+                                          f"{var.name} group {g + 1}") + f" ({n} file{'s' * (n != 1)})",
+                                    [results[i]], {"n": n, "group": g + 1}), results[i][1])
+                     for g, (i, n) in enumerate(distinct)]
+        v_xs = [xs[i] for i, _ in distinct]
+        v_colors = ([f"C{g % 10}" for g in range(len(distinct))] if len(distinct) <= 10
+                    else [colors[i] for i, _ in distinct])
+    if len(v_results) >= MANY_FILES and _plot_many(ax, var, vi, v_results, v_xs, v_colors, style, opts,
+                                                   errors, ctx.cancelled, ctx.layers):
+        if var.label and var.label.strip() != "-" and distinct is None:
+            _legend_proxies(ax, var, vi, v_results, v_colors, style)
+        return errors
+    for fi, (label, values) in enumerate(v_results):
+        if ctx.cancelled is not None and fi % 200 == 0 and ctx.cancelled():
+            raise RenderCancelled()
+        try:
+            if isinstance(v_xs[fi], Exception):
+                raise v_xs[fi]
+            if var.label and distinct is None:  # the user's legend text, for this file
+                text = _legend_label(var, label, [(label, values)], {"file": label, "n": 1})
+                _plot_lines(ax, text, values.get(var.name), v_xs[fi], style, opts,
+                            color=(f"C{vi % 10}" if vi0 else None) if nf == 1 else v_colors[fi],
+                            ls=None if nf == 1 else LINESTYLES[vi % len(LINESTYLES)], exact=True)
+            elif nf == 1:
+                _plot_lines(ax, var.name, values.get(var.name), v_xs[fi], style, opts,
+                            color=f"C{vi % 10}" if vi0 else None)
+            else:
+                suffix = f" [{label}]" if (len(lines) > 1 or vi0) and not var.label and rows is None else ""
+                _plot_lines(ax, label if not suffix else var.name, values.get(var.name),
+                            v_xs[fi], style, opts, color=v_colors[fi],
+                            ls=LINESTYLES[vi % len(LINESTYLES)], suffix=suffix, exact=bool(var.label))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{var.name} [{label}]: {e}" if nf > 1 else f"{var.name}: {e}")
+    return errors
+
+
+def _legend_proxies(ax, var, vi, results: Results, colors, style, limit: int = 60) -> None:
+    """Legend entries for lines drawn together (one collection): one per distinct text of the
+    user's legend template, in the colour of its first file."""
+    seen: dict = {}
+    for fi, (label, values) in enumerate(results):
+        text = _legend_label(var, label, [(label, values)], {"file": label, "n": 1})
+        if text not in seen:
+            seen[text] = colors[fi] if fi < len(colors) else f"C{vi % 10}"
+            if len(seen) > limit:
+                return  # (too many for a legend anyway)
+    ls = LINESTYLES[vi % len(LINESTYLES)] if style.get("ls") != "none" else "none"
+    for text, color in seen.items():
+        ax.plot([], [], color=color, ls=ls, marker=style.get("marker"), label=text)
+
+
+def _legend_label(var, default: str, results: Results, extra: dict) -> str:
+    """The legend text of a line: the variable's own (Plot setup -> Legend, a template with
+    {variables}) or the automatic one; "-": left out of the legend."""
+    template = (getattr(var, "label", "") or "").strip()
+    if not template:
+        return default
+    if template == "-":
+        return "_nolegend_"
+    names = {"name": var.name, "auto": default, **extra}
+    if results and "file" not in names and len(results) == 1:
+        names["file"] = results[0][0]
+    return overlays.legend_text(template, lambda n, r=results: _overlay_lookup(n, r), names)
+
+
+def _by_name(var, results: Results) -> str:
+    """The by= variable of fmean(..., by=T) & co. (for the automatic group labels), or ""."""
+    import re
+    m = re.search(r"\bby\s*=\s*([A-Za-z_]\w*)", getattr(var, "expr", "") or "")
+    name = m.group(1) if m else ""
+    return name if name and results and name in results[0][1] else ""
+
+
+def _short(value) -> str:
+    try:
+        a = np.asarray(value)
+        if a.size == 1 and a.dtype.kind in "biuf":
+            return f"{a.item():g}"
+    except Exception:  # noqa: BLE001
+        pass
+    text = str(value)
+    return text if len(text) <= 24 else text[:22] + "…"
 
 
 def _overlay_lookup(name: str, results: Results):
@@ -815,14 +1011,20 @@ def _draw_marks(ax, var, results: Results, colors, vi: int) -> list[str]:
         return [f"{var.name}: no number to draw"]
     if var.display == "vlines":
         ax.vlines(pos_a[keep], 0, 1, transform=ax.get_xaxis_transform(), colors=cols, linewidth=1.0,
-                  alpha=0.8, zorder=3, label=var.name)
+                  alpha=0.8, zorder=3, label=_legend_label(var, var.name, results, {"n": len(results)}))
     else:
         ax.hlines(pos_a[keep], 0, 1, transform=ax.get_yaxis_transform(), colors=cols, linewidth=1.0,
-                  alpha=0.8, zorder=3, label=var.name)
+                  alpha=0.8, zorder=3, label=_legend_label(var, var.name, results, {"n": len(results)}))
     return [f"{var.name}: {_err(bad[0])} ({len(bad)} file{'s' * (len(bad) != 1)})"] if bad else []
 
 
-def _finish_axes(ax, heat, lines, errors, opts, logy: bool, extra_handles=()):
+LEGEND_CHOICES = ("auto", "on", "off", "outside")  # Layout -> Legend per subplot
+
+
+def _finish_axes(ax, heat, lines, errors, opts, logy: bool, extra_handles=(), legend: str = "", members=()):
+    """legend: "auto" (the figure's Legend option: when it helps and is not too long), "on",
+    "off" or "outside" (right of the plot). Lines with the user's legend text (Plot setup ->
+    Legend) are shown in "auto" too."""
     if errors:
         shown = list(dict.fromkeys(errors))
         more = len(shown) - 6
@@ -838,14 +1040,30 @@ def _finish_axes(ax, heat, lines, errors, opts, logy: bool, extra_handles=()):
     for other in extra_handles:  # the second y axis' lines in the same legend
         h, lab = other.get_legend_handles_labels()
         handles, labels = handles + h, labels + lab
+    seen = {}
+    for h, lab in zip(handles, labels):  # the same text (e.g. "T = 2" for many files): one entry
+        if lab not in seen and not lab.startswith("_"):
+            seen[lab] = h
+    handles, labels = list(seen.values()), list(seen)
+    legend = (legend or "auto").strip().lower()
     max_entries = 4 if getattr(ax, "_npyviewer_panel", False) else MAX_LEGEND_ENTRIES  # small split panels
     has_shared = any(lab.endswith(("(all files)", "(these files)")) for lab in labels)
-    if opts.legend and (1 < len(handles) or has_shared) and 0 < len(handles) <= max_entries:
+    own = any((getattr(v, "label", "") or "").strip() not in ("", "-") for v in members)
+    if legend == "auto":
+        show = opts.legend and (1 < len(handles) or has_shared or own) and 0 < len(handles) <= max_entries
+    else:
+        show = legend in ("on", "outside") and 0 < len(handles) <= 200
+    if show:
+        ax._npyviewer_user_legend = legend in ("on", "outside")  # (Avoid overlaps leaves it alone)
         # loc="best" tests every data point against every legend position: with large
         # data that alone takes seconds, so use a fixed corner there
         points = sum(len(line.get_xdata()) for line in ax.lines)
-        ax.legend(handles, labels, fontsize="small",
-                  loc="best" if points <= LEGEND_BEST_MAX_POINTS else "upper right")
+        if legend == "outside":
+            ax.legend(handles, labels, fontsize="small", loc="upper left", bbox_to_anchor=(1.02, 1.0),
+                      borderaxespad=0.0)
+        else:
+            ax.legend(handles, labels, fontsize="small",
+                      loc="best" if points <= LEGEND_BEST_MAX_POINTS else "upper right")
     if logy and not heat:
         ax.set_yscale("log")
 
@@ -861,7 +1079,12 @@ def _colorbars(fig, ctx) -> None:
             fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax, label=label)
             cax = None
         else:
-            fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=axes, label=label, shrink=0.9)
+            # (lines over a heatmap: beyond the heatmap's own colour bar - _colorbar_beside)
+            pad = 0.05
+            if any(getattr(a, "_npyviewer_cax", None) is not None for a in axes):
+                width = max(a.get_position().width for a in axes) * fig.get_figwidth()  # (inches, roughly)
+                pad = min(0.5, 0.55 / max(width, 0.5))
+            fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=axes, label=label, shrink=0.9, pad=pad)
     if cax is not None:  # not needed after all
         fig.delaxes(cax)
 
@@ -946,7 +1169,7 @@ def _render_grid(fig, variables, ys, ctx) -> None:
             heat, lines, errors = _draw_members(fig, pax, members, xvar, xs, sub)
             if pax is ax:
                 errors = getattr(ax, "_npyviewer_split_errors", []) + errors
-            _finish_axes(pax, heat, lines, errors, opts, opts.logy)
+            _finish_axes(pax, heat, lines, errors, opts, opts.logy, members=members)
             if getattr(pax, "_npyviewer_inner", False):
                 pax.set_ylabel("")
             if title:
@@ -979,7 +1202,11 @@ def _render_layout(fig, variables, ys, ctx) -> None:
         what = "the layout" if block == layout.ALL else block
         rep_errors += [f"{what} repeated per {r['by']}: {e}" for e in errs]
     counts = {b: (len(groups[b]), r["arrange"], r["ncols"]) for b, r in reps.items()}
-    inst = layout.instances(fig, spec, counts, colorbar=ctx.color_map is not None or ctx.fvals is not None)
+    block_titles = {b: str(t) for b, t in (spec.get("titles") or {}).items() if str(t or "").strip()}
+    titled = {b for b in block_titles if b != layout.ALL or layout.ALL in reps}
+    inst = layout.instances(fig, spec, counts, colorbar=ctx.color_map is not None or ctx.fvals is not None,
+                            titled=titled)
+    title_slots = {key[1]: inst.pop(key) for key in [k for k in inst if isinstance(k, tuple)]}
     if None in inst:
         ctx.cbar_cax = fig.add_subplot(inst.pop(None))
     default = names[0]
@@ -996,7 +1223,7 @@ def _render_layout(fig, variables, ys, ctx) -> None:
             if ins is not None:
                 title, idx = groups[ins[0]][ins[1]]
                 c = _subset(ctx, idx)
-                label = title if top else None
+                label = title if top and ins[0] not in titled else None  # (a titled copy: in its title)
             panels = _make_cell(fig, slot, members, c)
             if ins is not None:
                 for pax, _, _ in panels:
@@ -1004,7 +1231,7 @@ def _render_layout(fig, variables, ys, ctx) -> None:
             cells.append((name, ins, panels, c, label))
     labelled = {ins for _, ins, _, _, label in cells if label}
     for k, (name, ins, panels, c, label) in enumerate(cells):  # a copy whose top subplots are empty
-        if ins is not None and ins not in labelled:
+        if ins is not None and ins not in labelled and ins[0] not in titled:
             cells[k] = (name, ins, panels, c, groups[ins[0]][ins[1]][0])
             labelled.add(ins)
     if not cells:
@@ -1050,6 +1277,23 @@ def _render_layout(fig, variables, ys, ctx) -> None:
                                label=label if pax is panels[0][0] or len(panels) == 1 else None)
             if right and twin_y is None and opts.split_share_y:
                 twin_y = getattr(pax, "_npyviewer_twin", None)
+    # titles of whole blocks (Layout -> title of a block / of the whole layout): templates with
+    # {variables} of the block's files, {group} = the copy's group, {n} = its number of files
+    for block, template in block_titles.items():
+        if block == layout.ALL and block not in titled:
+            fig.suptitle(_block_title(template, ctx.results, {"n": len(ctx.results)}), fontsize="large")
+            continue
+        for sub, ins in title_slots.get(block, []):
+            res, extra = ctx.results, {"n": len(ctx.results)}
+            if ins is not None and ins[0] in groups:
+                gtitle, idx = groups[ins[0]][ins[1]]
+                res = [ctx.results[i] for i in idx]
+                extra = {"group": gtitle, "n": len(idx)}
+            sub.suptitle(_block_title(template, res, extra), fontsize="medium")
+
+
+def _block_title(template: str, results: Results, extra: dict) -> str:
+    return overlays.legend_text(template, lambda n, r=results: _overlay_lookup(n, r), extra)
 
 
 def _draw_layout_panel(fig, ax, name, p, members, left, right, xvar, xs, ctx, opts, title, first, twin_y,
@@ -1077,7 +1321,8 @@ def _draw_layout_panel(fig, ax, name, p, members, left, right, xvar, xs, ctx, op
             ax2.set_ylim(ymin, ymax)
     if str(p.get("lines", "") or "").strip():  # Lines over the subplot (overlays.py)
         errors += overlays.draw_overlays(ax, p["lines"], lambda n, r=ctx.results: _overlay_lookup(n, r))
-    _finish_axes(ax, heat, lines, errors, opts, opts.logy or bool(p.get("logy")), extra_handles=twins)
+    _finish_axes(ax, heat, lines, errors, opts, opts.logy or bool(p.get("logy")), extra_handles=twins,
+                 legend=str(p.get("legend", "") or ""), members=members)
     if getattr(ax, "_npyviewer_inner", False):
         ax.set_ylabel("")
     if twins and getattr(ax, "_npyviewer_not_last", False):
